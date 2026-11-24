@@ -1,4 +1,5 @@
 "use client";
+import {loadApiConfigs} from "@/lib/settings-storage";
 import { RecommendContactModal } from "./recommend-contact-modal";
 import { introductionCandidates, introduceContact } from "@/lib/contact-introduction";
 import {markMediaSent, prepareSocialMedia} from '@/lib/social-media';
@@ -6,7 +7,8 @@ import {markMediaSent, prepareSocialMedia} from '@/lib/social-media';
 import {ReversePhoneRecord,ReconciliationRecord,ReverseComposerStatus,useReverseVisit} from "./reverse-phone-overlay";
 import {captureSelectedChat} from "@/lib/chat-screenshot";
 import {ChatScreenshotPreview} from "./chat-screenshot-preview";
-import {Users,Share2,ScanLine,PhoneCall} from "lucide-react";
+import {Users,Share2,ScanLine,PhoneCall,Archive} from "lucide-react";
+import {archiveCallSnapshot} from "@/lib/chat-call-archives";
 import {startReversePhone,REVERSE_TYPE,grabReversePhone} from "@/lib/reverse-phone-runtime";
 import {useAppBack} from "@/lib/back-navigation";
 import { LivePhotoInput } from "./live-photo";
@@ -44,6 +46,10 @@ import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletio
 import { offlineSpeakerMap } from "@/lib/offline-speakers";
 import { RotateCcw, Volume2 } from "lucide-react";
 import { OfflineDialogueText } from "./offline-dialogue-text";
+import {OfflineImageAttachment,OfflineImageComposeDialog,OfflinePendingImage} from "./offline-image-attachment";
+import {OfflineMusicFloat} from "./offline-music-float";
+import {loadOfflineImageDraft,saveOfflineImageDraft} from "@/lib/chat-offline-storage";
+import {offlineMusicContext} from "@/lib/offline-music-state";
 import { OfflineIcon } from "./offline-icons";
 import { offlineTextCount } from "@/lib/offline-dialogue";
 import { OfflineSceneClock, requestOfflineSceneAction, OfflineSceneControls } from "./offline-scene-controls";
@@ -82,14 +88,14 @@ import { GiftPickerModal } from "./gift-picker-modal";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { loadBindingConfig, loadPresets, loadRegexes, resolveBinding, resolveUserIdentity, USER_IDENTITIES_UPDATED_EVENT } from "@/lib/settings-storage";
 import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponse, buildEditableGroupRoundText } from "@/lib/group-chat-engine";
-import { loadChatOfflineSceneState, ensureChatOfflineScene, appendChatOfflineTurn, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, saveChatOfflineTurns, updateChatOfflineTurn, type ChatOfflineTurn } from "@/lib/chat-offline-storage";
+import { loadChatOfflineSceneState, ensureChatOfflineScene, appendChatOfflineTurn, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, saveChatOfflineTurns, updateChatOfflineTurn, type ChatOfflineTurn, type ChatOfflineImage } from "@/lib/chat-offline-storage";
 import { applyDisplayRegex, applyEditRegex } from "@/lib/llm-prompt-assembler";
 import { scheduleFollowUp, cancelFollowUp, cancelBackgroundGeneration, isBackgroundReplyGenerating } from "@/lib/follow-up-service";
 import { useKeyboardDismissAutoSend } from "@/components/chat/use-keyboard-dismiss-auto-send";
 import { cancelBailoutKey } from "@/lib/push-bailout-client";
 import { PENDING_REPLY_PREFIX } from "@/lib/friend-request-engine";
 import type { UserIdentity } from "@/components/settings/user-identity";
-import { AlertCircle, Blocks, CalendarDays, Share, List, Pencil, Check, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MoreHorizontal, X } from "lucide-react";
+import { AlertCircle, Blocks, CalendarDays, Share, List, Pencil, Check, Trash2, User, ChevronLeft, ChevronRight, Clapperboard, Clock, Gift, Languages, Loader2, MoreHorizontal, X, ImagePlus } from "lucide-react";
 import { setDebugChatState } from "@/lib/debug-store";
 import { SessionCustomCSS } from "@/components/ui/session-custom-css";
 import { setChatActive } from "@/lib/music-action-queue";
@@ -102,6 +108,7 @@ import { splitBilingualText } from "@/lib/bilingual-text";
 import { getSavedMomentsScreenName } from "@/lib/moments-profile";
 import { parseActionTags } from "@/lib/action-parser";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
+import { claimGroupPacket, moneyUnits } from "@/lib/group-red-packet";
 import { creditWalletBalance, payWithWalletBalance, loadWalletState, recordWalletPayment, recordWalletCredit, formatCurrencyAmount, walletCurrency, findUserWalletIdentityByTransaction, getActiveUserWalletIdentityId } from "@/lib/wallet-storage";
 import { loadDeliveredShoppingGifts, type ShoppingGiftCandidate } from "@/lib/shopping-gift-utils";
 import { syncShoppingDeliveries } from "@/lib/shopping-delivery";
@@ -584,6 +591,8 @@ type OfflineActionTarget = {
 type ContextMenuAnchor = {
     x: number;
     y: number;
+    top: number;
+    bottom: number;
 };
 
 type RenderChatMessage = ChatMessage & {
@@ -1071,6 +1080,7 @@ const LegacyOfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
     onToggleEmojiPanel: () => void;
     onSendText: (text: string) => boolean;
     onStopGeneration: () => void;
+    onInsertImage?: () => void;
 }>(function LegacyOfflineTextInputBar({
     isOfflineGenerating,
     sceneBusy = false,
@@ -1221,9 +1231,11 @@ const LegacyOfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, {
         </div>
     );
 }));
-const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, React.ComponentProps<typeof LegacyOfflineTextInputBar>>(function OfflineTextInputBar(props, ref) {
+const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, React.ComponentProps<typeof LegacyOfflineTextInputBar> & {hasPendingImage?:boolean}>(function OfflineTextInputBar(props, ref) {
     const [text, setText] = useState(""); const current = useRef("");
     const [dialogue, setDialogue] = useState(false);
+    const composer=useRef<HTMLDivElement>(null);
+    useEffect(()=>{const el=composer.current;if(!el)return;const host=el.closest<HTMLElement>('.chat-room-wrapper');const measure=()=>host?.style.setProperty('--offline-composer-height',`${el.offsetHeight}px`);const ro=new ResizeObserver(measure);ro.observe(el);measure();return()=>ro.disconnect();},[]);
     const textarea = useRef<HTMLTextAreaElement | null>(null);
     const pendingCaret = useRef<number | null>(null);
     useLayoutEffect(() => { const el = textarea.current; if (el && pendingCaret.current !== null) { const caret = pendingCaret.current; pendingCaret.current = null; el.focus(); el.setSelectionRange(caret, caret); syncSelection(); } }, [text]);
@@ -1242,12 +1254,13 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, React.Compon
         if (next === value) { el.focus(); el.setSelectionRange(caret, caret); syncSelection(); }
         else { pendingCaret.current = caret; update(next); }
     }
-    function send() { if (props.sceneBusy) return; if (props.isOfflineGenerating) { props.onStopGeneration(); return; } const value = current.current.trim(); if ((value || props.isSpectator) && props.onSendText(value)) { update(""); setDialogue(false); } }
-    return <div className="chat-input-bar chat-room-main-pane offline-composer" data-ui="input" data-offline-composer="true">
-        <button type="button" aria-label="返回线上模式" title="返回线上模式" disabled={props.isOfflineGenerating || props.sceneBusy} onClick={props.onToggleOfflineMode}><OfflineIcon kind="online" /></button>
+    function send() { if (props.sceneBusy) return; if (props.isOfflineGenerating) { props.onStopGeneration(); return; } const value = current.current.trim(); if ((value || props.hasPendingImage || props.isSpectator) && props.onSendText(value)) { update(""); setDialogue(false); } }
+    return <div ref={composer} className="chat-input-bar chat-room-main-pane offline-composer" data-ui="input" data-offline-composer="true">
+        <button type="button" className="offline-composer-online" aria-label="返回线上模式" title="返回线上模式" disabled={props.isOfflineGenerating || props.sceneBusy} onClick={props.onToggleOfflineMode}><OfflineIcon kind="online" /></button>
         <textarea ref={textarea} className="chat-input-textarea" rows={1} value={text} enterKeyHint="enter" disabled={props.sceneBusy || props.isSpectator} placeholder={dialogue ? "写下说出口的话…" : "写下此刻…"} onChange={e => { update(e.target.value); }} onSelect={syncSelection} />
-        <button type="button" aria-label="快捷添加语音台词" title="快捷添加语音台词" aria-pressed={dialogue} disabled={props.sceneBusy || props.isSpectator} onPointerDown={e => e.preventDefault()} onClick={toggleDialogue}><Volume2 size={23} /></button>
-        <button type="button" aria-label={props.isOfflineGenerating ? "停止线下生成" : "发送"} title={props.isOfflineGenerating ? "停止线下生成" : "发送"} disabled={props.sceneBusy || (!props.isOfflineGenerating && !props.isSpectator && !text.trim())} onClick={send}>{props.isOfflineGenerating ? <X size={23} /> : <OfflineIcon kind="send" />}</button>
+        <button type="button" className="offline-composer-image" aria-label="插入线下图片" title="插入图片" disabled={props.isOfflineGenerating || props.sceneBusy || props.isSpectator} onClick={()=>props.onInsertImage?.()}><ImagePlus size={21}/></button>
+        <button type="button" className="offline-composer-speech" aria-label="快捷添加语音台词" title="快捷添加语音台词" aria-pressed={dialogue} disabled={props.sceneBusy || props.isSpectator} onPointerDown={e => e.preventDefault()} onClick={toggleDialogue}><Volume2 size={23} /></button>
+        <button type="button" className="offline-composer-send" aria-label={props.isOfflineGenerating ? "停止线下生成" : "发送"} title={props.isOfflineGenerating ? "停止线下生成" : "发送"} disabled={props.sceneBusy || (!props.isOfflineGenerating && !props.isSpectator && !props.hasPendingImage && !text.trim())} onClick={send}>{props.isOfflineGenerating ? <X size={23} /> : <OfflineIcon kind="send" />}</button>
     </div>;
 }));
 
@@ -1276,6 +1289,12 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     const [offlineSceneBusy, setOfflineSceneBusy] = useState(false);
     const [theaterMode, setTheaterMode] = useState(() => kvGet(CHAT_THEATER_MODE_PREFIX + session.id) === "1");
     const [offlineTurns, setOfflineTurns] = useState<ChatOfflineTurn[]>([]);
+    const [offlineImageTarget,setOfflineImageTarget]=useState<{turnId:string;role:"user"|"assistant"}|null>(null);
+    const [offlineImageDialog,setOfflineImageDialog]=useState(false);
+    const [pendingOfflineImage,updatePendingOfflineImage]=useState<ChatOfflineImage|null>(()=>loadOfflineImageDraft(session.id));
+    const setPendingOfflineImage=(image:ChatOfflineImage|null)=>{saveOfflineImageDraft(session.id,image);updatePendingOfflineImage(image);};
+    useEffect(()=>{updatePendingOfflineImage(loadOfflineImageDraft(session.id));},[session.id]);
+
     const [offlineVisibleCount, setOfflineVisibleCount] = useState(OFFLINE_INITIAL_LOAD);
     const [pendingOfflineUserText, setPendingOfflineUserText] = useState("");
     const [isOfflineGenerating, setIsOfflineGenerating] = useState(false);
@@ -1587,47 +1606,57 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setActiveOfflineTarget(target);
     };
 
-    const getContextMenuInitialStyle = () => {
-        const anchor = contextMenuAnchor;
-        if (!anchor) return { left: 0, top: 0 };
-        return { left: anchor.x, top: Math.max(8, anchor.y - 90) };
+    const bubbleContextAnchor = (node: HTMLElement): ContextMenuAnchor => {
+        const rect = node.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, top: rect.top, bottom: rect.bottom };
     };
-
+    const getContextMenuInitialStyle = () => ({ left: 0, top: 0 });
     const positionFloatingContextMenu = (el: HTMLDivElement | null) => {
         if (!el || !contextMenuAnchor) return;
-        const margin = 8;
-        const gap = 12;
         const anchor = contextMenuAnchor;
-        const menuW = el.offsetWidth;
-        const menuH = el.offsetHeight;
-        const viewportW = window.innerWidth;
-        const viewportH = window.innerHeight;
-        let left = anchor.x - menuW / 2;
-        left = Math.max(margin, Math.min(left, viewportW - menuW - margin));
-        const placeBelow = anchor.y - menuH - gap < margin;
-        let top = placeBelow ? anchor.y + gap : anchor.y - menuH - gap;
-        top = Math.max(margin, Math.min(top, viewportH - menuH - margin));
-        el.style.left = `${left}px`;
-        el.style.top = `${top}px`;
+        const shell = wrapperRef.current?.getBoundingClientRect();
+        const visual = window.visualViewport;
+        const vp = { left: visual?.offsetLeft ?? 0, top: visual?.offsetTop ?? 0,
+            right: (visual?.offsetLeft ?? 0) + (visual?.width ?? window.innerWidth),
+            bottom: (visual?.offsetTop ?? 0) + (visual?.height ?? window.innerHeight) };
+        const margin = 8, gap = 12;
+        const bounds = { left: Math.max(vp.left, shell?.left ?? vp.left) + margin,
+            top: Math.max(vp.top, shell?.top ?? vp.top) + margin,
+            right: Math.min(vp.right, shell?.right ?? vp.right) - margin,
+            bottom: Math.min(vp.bottom, shell?.bottom ?? vp.bottom) - margin };
+        let containing: HTMLElement | null = el.parentElement;
+        while (containing) {
+            const style = window.getComputedStyle(containing);
+            if (style.transform !== "none" || style.perspective !== "none" ||
+                style.filter !== "none" || style.contain.includes("paint")) break;
+            containing = containing.parentElement;
+        }
+        const origin = containing?.getBoundingClientRect();
+        const sx = origin && containing?.offsetWidth ? origin.width / containing.offsetWidth || 1 : 1;
+        const sy = origin && containing?.offsetHeight ? origin.height / containing.offsetHeight || 1 : 1;
+        el.style.maxWidth = String(Math.max(60, bounds.right - bounds.left) / sx) + "px";
+        el.style.whiteSpace = "normal";
+        el.querySelectorAll<HTMLElement>(":scope > .flex").forEach(row => {
+            row.style.flexWrap = "wrap";
+            row.style.maxWidth = "100%";
+        });
+        const width = el.offsetWidth * sx, height = el.offsetHeight * sy;
+        const left = Math.max(bounds.left, Math.min(anchor.x - width / 2, bounds.right - width));
+        const below = anchor.top - height - gap < bounds.top && anchor.bottom + height + gap <= bounds.bottom;
+        const top = Math.max(bounds.top, Math.min(below ? anchor.bottom + gap : anchor.top - height - gap, bounds.bottom - height));
+        el.style.left = String((left - (origin?.left ?? 0)) / sx) + "px";
+        el.style.top = String((top - (origin?.top ?? 0)) / sy) + "px";
         el.style.right = "auto";
         el.style.bottom = "auto";
-        const tri = el.querySelector("[data-menu-triangle]") as HTMLElement | null;
-        if (tri) {
-            const triLeft = Math.max(14, Math.min(anchor.x - left, menuW - 14));
-            tri.style.left = `${triLeft}px`;
-            tri.style.right = "auto";
-            tri.style.transform = "translateX(-50%)";
-            if (placeBelow) {
-                tri.style.top = "-6px";
-                tri.style.bottom = "auto";
-                tri.style.borderTop = "none";
-                tri.style.borderBottom = "6px solid var(--ctx-menu-bg, #2c2c2c)";
-            } else {
-                tri.style.top = "auto";
-                tri.style.bottom = "-6px";
-                tri.style.borderBottom = "none";
-                tri.style.borderTop = "6px solid var(--ctx-menu-bg, #2c2c2c)";
-            }
+        const triangle = el.querySelector<HTMLElement>("[data-menu-triangle]");
+        if (triangle) {
+            triangle.style.left = String(Math.max(14, Math.min((anchor.x - left) / sx, el.offsetWidth - 14))) + "px";
+            triangle.style.right = "auto";
+            triangle.style.transform = "translateX(-50%)";
+            triangle.style.top = below ? "-6px" : "auto";
+            triangle.style.bottom = below ? "auto" : "-6px";
+            triangle.style.borderTop = below ? "none" : "6px solid var(--ctx-menu-bg, #2c2c2c)";
+            triangle.style.borderBottom = below ? "6px solid var(--ctx-menu-bg, #2c2c2c)" : "none";
         }
     };
 
@@ -2476,81 +2505,24 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     const getMsgSender = (m: ChatMessage) =>
         m.role === "user" ? (userIdentity?.name || "你") : (m.senderName || "未知");
 
-    // 红包：按 ownerName 匹配发送人，领取/退回
-    // 拼手气红包：随机分配金额（二倍均值法）
-    const calcRedPacketShare = (totalAmount: number, claimedAmounts: Record<string, number>, totalRecipients: number): number => {
-        const claimedTotal = Object.values(claimedAmounts).reduce((s, v) => s + v, 0);
-        const remaining = totalAmount - claimedTotal;
-        const claimedCount = Object.keys(claimedAmounts).length;
-        const leftCount = totalRecipients - claimedCount;
-        if (leftCount <= 1) return Math.round(remaining * 100) / 100; // 最后一个人拿剩余
-        const avg = remaining / leftCount;
-        const max = avg * 2;
-        const share = Math.max(0.01, Math.random() * max);
-        return Math.round(Math.min(share, remaining - 0.01 * (leftCount - 1)) * 100) / 100;
-    };
-
-    const handleGroupRedPacketAction = (action: "accept" | "decline", claimerName: string, ownerName?: string) => {
-        // 从 localStorage 读最新数据，避免 processGroupParts 循环中多人领取时闭包过期
-        const freshMessages = loadChatMessages(session.id);
-        const targetMsg = [...freshMessages].reverse().find(m => {
-            if (m.mediaType !== "red_packet") return false;
-            if (m.mediaData?.status !== "pending" && m.mediaData?.status !== "opened") return false;
-            // 已被领完的跳过
-            if (m.mediaData?.status === "opened") {
-                const cnt = m.mediaData?.count || 1;
-                if ((m.mediaData?.claimedBy?.length || 0) >= cnt) return false;
-            }
-            if (!ownerName) return true;
-            return getMsgSender(m) === ownerName;
-        });
-        if (!targetMsg) return;
-        // 已领过的不能重复领
-        if (targetMsg.mediaData?.claimedBy?.includes(claimerName)) return;
-        const owner = ownerName || getMsgSender(targetMsg);
-        const ownerDisplay = owner === (userIdentity?.name) ? "你" : owner;
-        // 发红包的人自己不能领
-        if (claimerName === owner) return;
-        const totalRecipients = targetMsg.mediaData?.count || 1;
-        // 已领满则拒绝
-        if ((targetMsg.mediaData?.claimedBy?.length || 0) >= totalRecipients) return;
-        if (action === "accept") {
-            const prevAmounts = targetMsg.mediaData?.claimedAmounts || {};
-            const share = calcRedPacketShare(targetMsg.mediaData?.amount || 0, prevAmounts, totalRecipients);
-            const recipientCharacter = groupCharacters.find(item => item.name === claimerName);
-            if (recipientCharacter && targetMsg.role === "user") recordWalletCredit({ ownerId: recipientCharacter.id, amount: share,
-                currency: walletCurrency(targetMsg.mediaData?.currency), title: `收到 ${ownerDisplay}的红包`, category: "红包",
-                relatedMessageId: `${targetMsg.id}:${recipientCharacter.id}` });
-            const claimedBy = [...(targetMsg.mediaData?.claimedBy || []), claimerName];
-            const claimedAmounts = { ...prevAmounts, [claimerName]: share };
-            // 所有人都领完才标记 opened，否则保持 pending 让其他人继续领
-            const allClaimed = claimedBy.length >= totalRecipients;
-            const newStatus = allClaimed ? "opened" as const : "pending" as const;
-            const updatedData = { ...targetMsg.mediaData, status: newStatus, claimedBy, claimedAmounts };
-            updateMessageMediaData(targetMsg.id, updatedData);
-            setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: updatedData } : m));
-            const sysMsg = pushChatMessage({
-                sessionId: session.id,
-                role: "assistant",
-                content: `${claimerName}领取了${ownerDisplay}的红包，金额:${share}元`,
-                mediaType: "accept_red_packet",
-                mediaData: { claimer: claimerName, owner: ownerDisplay },
-                senderName: claimerName,
-                ...buildAssistantActionEditMeta(`[${claimerName}领取了${ownerDisplay}的红包]`),
-            });
-            setMessages(prev => [...prev, sysMsg]);
-        } else {
-            const sysMsg = pushChatMessage({
-                sessionId: session.id,
-                role: "assistant",
-                content: `${claimerName}退回了${ownerDisplay}的红包`,
-                mediaType: "decline_red_packet",
-                mediaData: { claimer: claimerName, owner: ownerDisplay },
-                senderName: claimerName,
-                ...buildAssistantActionEditMeta(`[${claimerName}退回了${ownerDisplay}的红包]`),
-            });
-            setMessages(prev => [...prev, sysMsg]);
-        }
+    // All group claims (human or AI) go through the same wallet-and-message ledger.
+    const handleGroupRedPacketAction = (action: "accept" | "decline", claimerName: string, ownerName?: string, actorId?: string) => {
+        if (action !== "accept") return;
+        const recipient = groupCharacters.find(c => c.id === actorId) || groupCharacters.find(c => c.name === claimerName);
+        if (!recipient) return;
+        const fresh = loadChatMessages(session.id);
+        const target = [...fresh].reverse().find(m => m.mediaType === "red_packet" && (!ownerName || getMsgSender(m) === ownerName));
+        if (!target) return;
+        const result = claimGroupPacket(target, { id: recipient.id, characterId: recipient.id, name: recipient.name });
+        if (!result.message) { if (result.error === "红包已领完") showChatToast(`${recipient.name}没抢到，红包已领完`); return; }
+        const updated = result.message;
+        setMessages(prev => prev.map(m => m.id === updated.id ? updated : m));
+        const owner = getMsgSender(target);
+        const sys = pushChatMessage({ sessionId: session.id, role: "assistant", senderName: recipient.name, senderCharacterId: recipient.id,
+            content: `${recipient.name}领取了${owner}的红包，金额:${formatCurrencyAmount(result.amount!, walletCurrency(target.mediaData?.currency))}`,
+            mediaType: "accept_red_packet", mediaData: { claimer: recipient.name, owner },
+            ...buildAssistantActionEditMeta(`[${recipient.name}领取了${owner}的红包]`) });
+        setMessages(prev => [...prev, sys]);
     };
 
     // 转账：按 ownerName 匹配发送人，且验证 claimerName === recipientName
@@ -2600,61 +2572,6 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setMessages(prev => [...prev, sysMsg]);
     };
 
-    const handleGroupPaymentRequestAction = (action: "accept" | "decline", claimerName: string, ownerName?: string) => {
-        const freshMessages = loadChatMessages(session.id);
-        const targetMsg = [...freshMessages].reverse().find(m => {
-            if (m.mediaType !== "payment_request" || m.mediaData?.status !== "pending") return false;
-            if (!ownerName) return true;
-            const sender = m.mediaData?.paymentRequesterName || m.mediaData?.senderName || getMsgSender(m);
-            return sender === ownerName;
-        });
-        if (!targetMsg) return;
-        const owner = ownerName || targetMsg.mediaData?.paymentRequesterName || targetMsg.mediaData?.senderName || getMsgSender(targetMsg);
-        const ownerDisplay = owner === (userIdentity?.name) ? "你" : owner;
-        const isAccept = action === "accept";
-        const updatedData = {
-            ...targetMsg.mediaData,
-            status: isAccept ? "paid" as const : "declined" as const,
-            paymentResolvedAt: new Date().toISOString(),
-            paymentPayerName: claimerName,
-        };
-        if (targetMsg.role === "user") {
-            const payer = groupCharacters.find(item => item.name === claimerName);
-            const settled = settleShoppingPaymentRequest({
-                orderId: targetMsg.mediaData?.shoppingOrderId,
-                requestId: targetMsg.mediaData?.paymentRequestId,
-                accepted: isAccept,
-                payerCharacterId: payer?.id,
-                payerCharacterName: claimerName,
-            });
-            if (isAccept && (!settled || settled.paymentStatus !== "paid_by_character")) {
-                showChatToast(`${claimerName}的钱包余额不足，代付未完成`);
-                return;
-            }
-        }
-        updateMessageMediaData(targetMsg.id, updatedData);
-        setMessages(prev => prev.map(m => m.id === targetMsg.id ? { ...m, mediaData: updatedData } : m));
-        const sysText = isAccept
-            ? `${claimerName}接受了${ownerDisplay}的代付请求`
-            : `${claimerName}拒绝了${ownerDisplay}的代付请求`;
-        const sysMsg = pushChatMessage({
-            sessionId: session.id,
-            role: "assistant",
-            content: sysText,
-            mediaType: isAccept ? "accept_payment_request" : "decline_payment_request",
-            mediaData: { claimer: claimerName, owner: ownerDisplay },
-            senderName: claimerName,
-            ...buildAssistantActionEditMeta(
-                isAccept
-                    ? `[${claimerName}接受了${ownerDisplay}的代付]`
-                    : `[${claimerName}拒绝了${ownerDisplay}的代付]`
-            ),
-        });
-        setMessages(prev => [...prev, sysMsg]);
-    };
-
-    // Group admin action from AI output: validate permission + apply.
-    // Returns display fields, or null when the tag must be silently dropped.
     const applyAIGroupAdminAction = (actorCharacterId: string, data: ChatMessage["mediaData"]) => {
         if (!session.isGroup || !data?.adminAction) return null;
         const action = data.adminAction as GroupAdminAction;
@@ -2731,7 +2648,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             for (const part of parts) {
                 throwIfGenerationStopped(guard);
                 if (part.mediaType === "meeting_invite") continue;
-                if (part.mediaType === "gift") continue; // 礼物及外卖只投递到单聊
+                if (part.mediaType === "gift" || part.mediaType === "payment_request" || part.mediaType === "accept_payment_request" || part.mediaType === "decline_payment_request") continue; // 礼物、外卖及代付仅单聊
                 // Filter action types
                 if (part.mediaType === "voice_call" || part.mediaType === "video_call") {
                     if (session.isSpectator) continue; // 围观群不能把用户卷进群通话
@@ -2745,14 +2662,14 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     throwIfGenerationStopped(guard);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
-                    handleGroupRedPacketAction("accept", claimer, owner);
+                    handleGroupRedPacketAction("accept", claimer, owner, r.characterId);
                     continue;
                 }
                 if (part.mediaType === "decline_red_packet") {
                     throwIfGenerationStopped(guard);
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
-                    handleGroupRedPacketAction("decline", claimer, owner);
+                    handleGroupRedPacketAction("decline", claimer, owner, r.characterId);
                     continue;
                 }
                 if (part.mediaType === "accept_transfer") {
@@ -2767,20 +2684,6 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     const claimer = part.mediaData?.claimer || r.characterName;
                     const owner = part.mediaData?.owner;
                     handleGroupTransferAction("decline", claimer, owner);
-                    continue;
-                }
-                if (part.mediaType === "accept_payment_request") {
-                    throwIfGenerationStopped(guard);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupPaymentRequestAction("accept", claimer, owner);
-                    continue;
-                }
-                if (part.mediaType === "decline_payment_request") {
-                    throwIfGenerationStopped(guard);
-                    const claimer = part.mediaData?.claimer || r.characterName;
-                    const owner = part.mediaData?.owner;
-                    handleGroupPaymentRequestAction("decline", claimer, owner);
                     continue;
                 }
                 if (part.mediaType === "group_admin_notice") {
@@ -3729,6 +3632,9 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     ): { ok: boolean; mediaData?: ChatMessage["mediaData"] } => {
         if (mediaType !== "red_packet" && mediaType !== "transfer") return { ok: true, mediaData };
         const amount = getMoneyMediaAmount(mediaData);
+        if (session.isGroup && mediaType === "red_packet" && amount * moneyUnits(walletCurrency(mediaData?.currency)) < (mediaData?.count || 1)) {
+            showChatToast("总金额不足，每份至少需要一个最小货币单位"); return { ok: false };
+        }
         if (amount <= 0) {
             showChatToast("金额无效");
             return { ok: false };
@@ -4565,8 +4471,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
     const formatOfflineTurnXml = useCallback((turn: ChatOfflineTurn): string => formatOfflineTurnXmlShared(turn), []);
 
-    const buildOfflinePromptHistory = (turns: ChatOfflineTurn[], pendingUserContent: string): ChatMessage[] =>
-        buildOfflinePromptHistoryShared(session, turns, pendingUserContent);
+    const buildOfflinePromptHistory = (turns: ChatOfflineTurn[], pendingUserContent: string, pendingImage?:ChatOfflineImage): ChatMessage[] =>
+        buildOfflinePromptHistoryShared(session, turns, pendingUserContent, pendingImage);
     const getOfflineCopyText = (turn: ChatOfflineTurn, role: OfflineActionTarget["role"]): string => {
         if (role === "user") return turn.userContent;
         return formatOfflineTurnXml(turn);
@@ -4628,8 +4534,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         if ((e.target as HTMLElement).closest("button, a, input, textarea")) return;
         if (e.pointerType === "mouse" && e.button !== 0) return;
         e.preventDefault();
-        const anchor = { x: e.clientX, y: e.clientY };
-        startPosRef.current = anchor;
+        const anchor = bubbleContextAnchor(e.currentTarget as HTMLElement);
+        startPosRef.current = { x: e.clientX, y: e.clientY };
         longPressTriggeredRef.current = false;
         if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = setTimeout(() => {
@@ -4697,8 +4603,12 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             return false;
         }
         const currentText = inputText.trim();
-        if (!currentText && !(session.isGroup && session.isSpectator)) return false;
+        if (!currentText && !pendingOfflineImage && !(session.isGroup && session.isSpectator)) return false;
 
+        if(pendingOfflineImage?.usage!=="decoration"&&pendingOfflineImage?.ref&&pendingOfflineImage.recognition!=="manual"){
+            const slot=resolveBinding(loadBindingConfig(),session.isGroup?undefined:session.contactId,session.isGroup?"group_chat":"chat");
+            if(!loadApiConfigs().find(c=>c.id===slot.apiConfigId)?.enableImageRecognition){showChatToast("当前 API 未开启识图，请重新添加图片并选择手动识图");return false;}
+        }
         cancelFollowUp(session.id);
         setShowPlusMenu(false);
         setShowEmojiPanel(false);
@@ -4715,7 +4625,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
         void (async () => {
             try {
-                const history = buildOfflinePromptHistory(offlineTurns, currentText);
+                const history = buildOfflinePromptHistory(offlineTurns, currentText + offlineMusicContext(session.id), pendingOfflineImage||undefined);
                 const onOfflineDelta = (delta: string) => {
                     if (!isCurrentOfflineRun()) return;
                     offlineStreamAccumRef.current += delta;
@@ -4755,8 +4665,12 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     reasoningText: result.reasoning,
                     thinkingText: result.thinking,
                     thinkingTag: result.thinkingTag,
+                    userImage: pendingOfflineImage?.targetRole!=="assistant"?pendingOfflineImage||undefined:undefined,
+                    assistantImage: pendingOfflineImage?.targetRole==="assistant"?pendingOfflineImage:undefined,
                 });
+                setPendingOfflineImage(null);
                 setOfflineTurns(prev => [...prev, saved]);
+
             } catch (error: any) {
                 if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
                 offlineTextInputRef.current?.setText(currentText);
@@ -5237,8 +5151,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         // Prevent text selection on long press
         e.preventDefault();
 
-        const anchor = { x: e.clientX, y: e.clientY };
-        startPosRef.current = anchor;
+        const anchor = bubbleContextAnchor(e.currentTarget as HTMLElement);
+        startPosRef.current = { x: e.clientX, y: e.clientY };
         longPressTriggeredRef.current = false;
 
         if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
@@ -5322,6 +5236,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             >
                 <div className="flex">
                     <button onClick={() => { copyTextToClipboard(getOfflineCopyText(turn, role)); setActiveOfflineTarget(null); }} className="ctx-menu-btn">复制</button>
+                    <button onClick={()=>{setOfflineImageTarget({turnId:turn.id,role});setOfflineImageDialog(true);setActiveOfflineTarget(null);}} className="ctx-menu-btn">为这一轮配图</button>
                     <button onClick={() => handleOfflineEditStart(turn, role)} className="ctx-menu-btn">编辑</button>
                     <button onClick={() => void handleOfflineRetryFrom(turn.id)} className="ctx-menu-btn">重回本段</button>
                 </div>
@@ -5416,7 +5331,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         return wrapperRef.current ? createPortal(menu, wrapperRef.current) : menu;
     };
 
-    const renderDeleteOnlyContextMenu = (onDelete: () => void, onMultiSelect?: () => void) => {
+    const renderDeleteOnlyContextMenu = (onDelete: () => void, onMultiSelect?: () => void, onArchive?: () => void) => {
         const menu = (
             <div
                 onPointerDown={e => e.stopPropagation()}
@@ -5424,6 +5339,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 style={getContextMenuInitialStyle()}
                 className="ctx-menu chat-floating-ctx-menu flex py-[6px] px-0"
             >
+                {onArchive && <button type="button" aria-label="归档通话" title="归档通话" className="ctx-menu-btn" onClick={e => { e.stopPropagation(); onArchive(); closeContextMenu(); }}><Archive size={17}/></button>}
                 {onMultiSelect && (
                     <button
                         onClick={(e) => {
@@ -5917,9 +5833,20 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     // 这样缩小为悬浮窗时聊天页与通话组件可以同时挂载，通话状态（计时/字幕）不会丢失。
 
     const OfflineComposer = OfflineTextInputBar;
+    const offlineImageRecent=offlineTurns.flatMap((turn,index)=>[
+      ...(turn.userContent.trim()?[{turnId:turn.id,role:"user" as const,label:`#${index*2+1} · 我的内容${turn.userImage?"（替换图片）":""}`}]:[]),
+      ...(turn.assistantContent.trim()?[{turnId:turn.id,role:"assistant" as const,label:`#${index*2+2} · 角色内容${turn.assistantImage?"（替换图片）":""}`}]:[])
+    ]).slice(-30).reverse();
+    const setOfflineImage=(target:{turnId:string;role:"user"|"assistant"},image:ChatOfflineImage)=>{
+      if(target.turnId==="__next__") {setPendingOfflineImage({...image,targetRole:target.role});return;}
+      const field=target.role==="user"?"userImage":"assistantImage";
+      const updated=updateChatOfflineTurn(session.id,target.turnId,{[field]:image});
+      if(updated){setOfflineTurns(previous=>previous.map(turn=>turn.id===target.turnId?updated:turn));}
+    };
     const offlineFooter = (turn: ChatOfflineTurn, role: "user" | "assistant", index: number) => <div className="offline-card-footer" onPointerDown={e => e.stopPropagation()}>
         <span title="记录时间；故事时间可通过时钟单独调整">#{index} · {offlineTextCount(role === "user" ? turn.userContent : turn.assistantContent)}字 · {formatChatUiTime(turn.createdAt)}</span>
         <div>{role === "assistant" ? <OfflineSceneClock sessionId={session.id} disabled={isOfflineGenerating || offlineSceneBusy} /> : null}
+        <button type="button" aria-label="为此条线下内容配图" title="配图" disabled={isOfflineGenerating || offlineSceneBusy} onClick={()=>{setOfflineImageTarget({turnId:turn.id,role});setOfflineImageDialog(true);}}><ImagePlus size={15}/></button>
         <button type="button" aria-label={role === "user" ? "编辑我的线下内容" : "编辑角色线下内容"} disabled={isOfflineGenerating || offlineSceneBusy} onClick={() => handleOfflineEditStart(turn, role)}><Pencil size={15} /></button>
         {(role === "assistant" || !turn.assistantContent.trim()) ? <button type="button" aria-label="重回线下回复" title="重回整段回复" disabled={isOfflineGenerating || offlineSceneBusy} onClick={() => void handleOfflineRetryFrom(turn.id)}><RotateCcw size={15}/></button> : null}
         <button type="button" aria-label={role === "user" ? "删除我的线下内容" : "删除角色线下内容"} disabled={isOfflineGenerating || offlineSceneBusy} onClick={() => {
@@ -5929,6 +5856,10 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         }}><Trash2 size={15} /></button></div>
     </div>;
 
+    // Replacing a card creates a fresh image revision. Edits of an existing card preserve its original prompt.
+    const createOfflineImage=(target:{turnId:string;role:"user"|"assistant"},image:ChatOfflineImage)=>{
+      setOfflineImage(target,{...image,id:`image_${Date.now()}_${Math.random().toString(36).slice(2,7)}`});
+    };
     const chatRoomBackgroundStyle = bgImageResolved ? {
         backgroundColor: "#fff",
         backgroundImage: `url(${bgImageResolved})`,
@@ -6050,12 +5981,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                 if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                             }
                                         }}
-                                        onContextMenu={(e) => { e.preventDefault(); openOfflineContextMenu({ turnId: turn.id, role: "user" }, { x: e.clientX, y: e.clientY }); }}
+                                        onContextMenu={(e) => { e.preventDefault(); openOfflineContextMenu({ turnId: turn.id, role: "user" }, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                         {...(activeOfflineTarget?.turnId === turn.id && activeOfflineTarget.role === "user" ? { "data-active": "" } : {})}
                                     >
                                         {activeOfflineTarget?.turnId === turn.id && activeOfflineTarget.role === "user" && renderOfflineContextMenu(turn, "user")}
                                         <OfflineDialogueText text={offlineDisplay.userContent} role="user" characterId={session.contactId} speakers={offlineSpeakers} defaultExpanded={session.collapseBilingualTranslation === false} />
                                     </div>
+                                    {turn.userImage&&<OfflineImageAttachment image={turn.userImage} turnId={turn.id} role="user" characterId={session.contactId} onChange={image=>setOfflineImage({turnId:turn.id,role:"user"},image)}/>}
                                     {offlineFooter(turn, "user", (offlineTurns.indexOf(turn) * 2) + 1)}
                                 </div>
                                 <div className="chat-offline-entry" data-role="assistant" style={offlineDisplay.assistantContent.trim() ? undefined : { display: "none" }}>
@@ -6078,11 +6010,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                 onClick={(e) => {
                                                     e.preventDefault();
                                                     e.stopPropagation();
-                                                    const rect = e.currentTarget.getBoundingClientRect();
-                                                    openOfflineContextMenu({ turnId: turn.id, role: "assistant" }, {
-                                                        x: rect.left + rect.width / 2,
-                                                        y: rect.bottom,
-                                                    });
+                                                    openOfflineContextMenu({ turnId: turn.id, role: "assistant" }, bubbleContextAnchor(e.currentTarget as HTMLElement));
                                                 }}
                                             >
                                                 <MoreHorizontal size={16} strokeWidth={2} />
@@ -6115,12 +6043,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                 if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                             }
                                         }}
-                                        onContextMenu={(e) => { e.preventDefault(); openOfflineContextMenu({ turnId: turn.id, role: "assistant" }, { x: e.clientX, y: e.clientY }); }}
+                                        onContextMenu={(e) => { e.preventDefault(); openOfflineContextMenu({ turnId: turn.id, role: "assistant" }, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                         {...(activeOfflineTarget?.turnId === turn.id && activeOfflineTarget.role === "assistant" ? { "data-active": "" } : {})}
                                     >
                                         {activeOfflineTarget?.turnId === turn.id && activeOfflineTarget.role === "assistant" && renderOfflineContextMenu(turn, "assistant")}
                                         <OfflineDialogueText text={offlineDisplay.assistantContent} role="assistant" characterId={session.contactId} speakers={offlineSpeakers} defaultExpanded={session.collapseBilingualTranslation === false} />
                                     </div>
+                                    {turn.assistantImage&&<OfflineImageAttachment image={turn.assistantImage} turnId={turn.id} role="assistant" characterId={session.contactId} onChange={image=>setOfflineImage({turnId:turn.id,role:"assistant"},image)}/>}
                                     {offlineFooter(turn, "assistant", (offlineTurns.indexOf(turn) * 2) + 2)}
                                 </div>
                             </div>
@@ -6201,7 +6130,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                             if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                         }
                                     }}
-                                    onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(`vc-${vcGroup.startId}`, { x: e.clientX, y: e.clientY }); }}
+                                    onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(`vc-${vcGroup.startId}`, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                     onClick={() => {
                                         if (activeMessageId === `vc-${vcGroup.startId}`) return;
                                         setExpandedVoiceCallIds(prev => {
@@ -6234,6 +6163,17 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                             groupMsgIds.forEach(id => deleteChatMessage(id));
                                             setMessages(prev => prev.filter(m => !groupMsgIds.includes(m.id)));
                                         });
+                                    }, undefined, () => {
+                                        const saved = archiveCallSnapshot({
+                                            sessionId: session.id,
+                                            sourceId: vcGroup.callId || vcGroup.manualId || vcGroup.startId,
+                                            kind: vcGroup.callType,
+                                            date: Date.parse(groupMessages[0]?.createdAt || "") || Date.now(),
+                                            duration: vcGroup.duration,
+                                            messages: groupMessages,
+                                            mode: "manual",
+                                        });
+                                        showChatToast(saved ? "已归档本次通话文字" : "没有可归档的通话内容");
                                     })}
                                 </div>
                                 {vcGroup.manualId && <button className="chat-multi-select-forward-btn" type="button" onClick={()=>{removeManualCallGroup(vcGroup.manualId!);setManualGroups(loadManualCallGroups());}}>取消整理，恢复消息</button>}
@@ -6254,7 +6194,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                                 if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                                             }
                                                         }}
-                                                        onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(gMsg.id, { x: e.clientX, y: e.clientY }); }}
+                                                        onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(gMsg.id, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                                         className="chat-sys-msg relative cursor-pointer"
                                                         {...(activeMessageId === gMsg.id ? { "data-active": "" } : {})}
                                                     >
@@ -6280,7 +6220,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                                     if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                                                 }
                                                             }}
-                                                            onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(gMsg.id, { x: e.clientX, y: e.clientY }); }}
+                                                            onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(gMsg.id, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                                             className={`chat-bubble-role-${gMsg.role} py-2 px-3 rounded-md break-words relative cursor-pointer`}
                                                             {...(activeMessageId === gMsg.id ? { "data-active": "" } : {})}
                                                         >
@@ -6426,7 +6366,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                 if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                             }
                                         }}
-                                        onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); }}
+                                        onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(msg.id, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                         className={isSystemInstruction
                                             ? "chat-system-instruction-card relative cursor-pointer"
                                             : `chat-sys-msg break-all max-w-[90%] relative cursor-pointer${blacklistEvent ? " chat-blacklist-event" : ""}${
@@ -6489,7 +6429,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                 if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                             }
                                         }}
-                                        onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); }}
+                                        onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(msg.id, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                         className="chat-sys-msg mx-auto relative cursor-pointer"
                                         {...(activeMessageId === msg.id ? { "data-active": "" } : {})}
                                     >
@@ -6513,7 +6453,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                             if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                                         }
                                                     }}
-                                                    onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); }}
+                                                    onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(msg.id, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
                                                     onClick={(e) => {
                                                         if (activeMessageId === msg.id) return;
                                                         e.stopPropagation();
@@ -6587,7 +6527,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                         if (dx > 10 || dy > 10) handleMessagePointerCancel();
                                                     }
                                                 },
-                                                onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); openMessageContextMenu(msg.id, { x: e.clientX, y: e.clientY }); },
+                                                onContextMenu: (e: React.MouseEvent) => { e.preventDefault(); openMessageContextMenu(msg.id, bubbleContextAnchor(e.currentTarget as HTMLElement)); },
                                             } : {})}
                                             className={`chat-bubble-role-${msg.role} ${isMediaBubble ? "chat-bubble-media" : ""} ${isStandaloneHtmlPreview ? "chat-bubble-html-preview" : ""} ${renderMsg.mediaType === "music_share" ? "chat-bubble-music-share" : ""} ${renderMsg.mediaType === "gift" || renderMsg.mediaType === "image" || isStandaloneHtmlPreview ? "rounded-none" : "rounded-md"} break-words relative cursor-pointer select-none`}
                                             style={isStandaloneHtmlPreview ? STANDALONE_CARD_BUBBLE_STYLE : undefined}
@@ -6829,13 +6769,17 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     </button>
                 </div>
             )}
+            {offlineMode&&!isMultiSelectMode&&<OfflineMusicFloat sessionId={session.id}/>}
+            {offlineImageDialog&&<OfflineImageComposeDialog allowNext={!offlineImageTarget} key={`${session.id}:${offlineImageTarget?.turnId||"new"}:${offlineImageTarget?.role||"user"}`} target={offlineImageTarget} recent={offlineImageRecent} session={session} characterId={session.contactId} onClose={()=>setOfflineImageDialog(false)} onCreate={createOfflineImage}/>}
             {screenshot&&<ChatScreenshotPreview blob={screenshot} onClose={()=>setScreenshot(null)}/>}
             {favoriteVoice && <VoiceFavoriteDialog key={favoriteVoice.sourceKey} draft={favoriteVoice} onClose={()=>setFavoriteVoice(null)} onSaved={()=>showChatToast("已保存到设置 → 语音收藏")}/>}
             {manualDialog && <ManualCallDialog count={selectedMessageIds.size} onClose={()=>setManualDialog(false)} onSave={(callType,duration)=>{
                 const ids=Array.from(selectedMessageIds);saveManualCallGroup({id:`manual_call_${Date.now()}_${Math.random().toString(36).slice(2,8)}`,sessionId:session.id,messageIds:ids,callType,duration});setManualGroups(loadManualCallGroups());setManualDialog(false);setIsMultiSelectMode(false);setSelectedMessageIds(new Set());
             }}/>}
+            {offlineMode&&pendingOfflineImage&&!isMultiSelectMode&&<OfflinePendingImage disabled={isOfflineGenerating} image={pendingOfflineImage} onRemove={()=>setPendingOfflineImage(null)} onTargetChange={role=>setPendingOfflineImage({...pendingOfflineImage,targetRole:role})}/>}
             {!isMultiSelectMode && (offlineMode ? (
                 <OfflineComposer
+                    hasPendingImage={!!pendingOfflineImage}
                     sceneBusy={offlineSceneBusy}
                     key={session.id}
                     ref={offlineTextInputRef}
@@ -6847,6 +6791,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     onCloseEmojiPanel={() => setShowEmojiPanel(false)}
                     onToggleEmojiPanel={() => { setShowEmojiPanel(!showEmojiPanel); setShowStickerPanel(false); setShowPlusMenu(false); }}
                     onSendText={handleOfflineSend}
+                    onInsertImage={()=>{setOfflineImageTarget(null);setOfflineImageDialog(true);}}
                     onStopGeneration={clearOfflineGeneration}
                 />
             ) : (

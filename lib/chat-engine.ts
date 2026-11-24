@@ -1,3 +1,5 @@
+import { recordErrorDiagnostic } from "./error-diagnostics";
+import {imagePromptLanguageInstruction} from './image-prompt-language';
 import { MUSIC_SHARE_FORMAT_INSTRUCTION } from "./music-share-format";
 import {inspectionIntentInstruction,extractInspectionIntent,inspectionStreamFilter} from './phone-inspection-settings';
 import {phoneKnowledge,applyPhoneControl,phoneTextStream} from "./checkphone-access";
@@ -295,6 +297,22 @@ async function resolveVisionImageRefForApi(imageRef: string): Promise<VisionImag
 }
 
 export async function prepareVisionPromptImageMessage(msg: ChatMessage): Promise<void> {
+    const diary=msg.mediaData?.cityDiarySnapshot;
+    if(diary && !msg.mediaData?.snapshotVisionOmitted){
+        const urls:string[]=[];
+        for(const ref of diary.photos||[]){
+            const index=diary.photos!.indexOf(ref);
+            if(ref.startsWith('text://') || diary.photoDescriptions?.[index])continue;
+            try{
+                const raw=ref.startsWith('asset://')?await (await import('./chat-asset-storage')).getChatImageFromIndexedDB(ref.slice(8)):ref;
+                if(!raw)continue;
+                const result=await resolveVisionImageRefForApi(raw);
+                if('url' in result && /^(data:image\/|https?:)/.test(result.url))urls.push(result.url);
+            }catch{ /* A missing photo never prevents sending the rest of the snapshot. */ }
+        }
+        msg.mediaData={...msg.mediaData,snapshotImageUrls:urls};
+        return;
+    }
     if (msg.mediaType === "sticker") {
         if (msg.role !== "user") return;
         const stickerUrl = msg.mediaData?.stickerUrl?.trim();
@@ -309,6 +327,13 @@ export async function prepareVisionPromptImageMessage(msg: ChatMessage): Promise
     }
 
     if (!isVisionPromptImageMessage(msg) || !msg.mediaUrl) return;
+    // Offline Chat cards and manual uploads use asset:// IDs in the local image DB.
+    // Resolve them before invoking the regular vision compression pipeline.
+    if (msg.mediaUrl.startsWith("asset://")) {
+        const raw=await (await import("./chat-asset-storage")).getChatImageFromIndexedDB(msg.mediaUrl.slice(8));
+        if (!raw) { msg.mediaUrl=undefined; return; }
+        msg.mediaUrl=raw;
+    }
     const result = await resolveVisionImageRefForApi(msg.mediaUrl);
     if ("url" in result) {
         msg.mediaUrl = result.url;
@@ -318,18 +343,21 @@ export async function prepareVisionPromptImageMessage(msg: ChatMessage): Promise
 }
 
 function isVisionPromptImageMessage(msg: ChatMessage): boolean {
-    return msg.mediaType === "image"
+    return Boolean(msg.mediaData?.cityDiarySnapshot?.photos?.some((ref,index)=>!ref.startsWith("text://")&&!msg.mediaData?.cityDiarySnapshot?.photoDescriptions?.[index])&&!msg.mediaData?.snapshotVisionOmitted)
+        || msg.mediaType === "image"
         || (msg.role === "user" && msg.mediaType === "sticker" && Boolean(msg.mediaData?.stickerUrl))
         || (msg.mediaType === "media_file" && msg.mediaData?.fileType === "image");
 }
 
 function hasVisionPromptImageData(msg: ChatMessage): boolean {
+    if(msg.mediaData?.cityDiarySnapshot)return !msg.mediaData.snapshotVisionOmitted;
     return msg.mediaType === "sticker"
         ? Boolean(msg.mediaData?.stickerUrl)
         : Boolean(msg.mediaUrl);
 }
 
 function stripVisionPromptImageData(msg: ChatMessage): ChatMessage {
+    if(msg.mediaData?.cityDiarySnapshot)return {...msg,mediaData:{...msg.mediaData,snapshotVisionOmitted:true,snapshotImageUrls:undefined}};
     if (msg.mediaType === "sticker") {
         return {
             ...msg,
@@ -599,6 +627,7 @@ async function applyChatPluginLlmRequest<T extends { role: string }>(
     purpose: string,
     sessionId?: string,
 ): Promise<{ messages: T[]; preset: PresetConfig | null }> {
+    messages=[{role:"system",content:imagePromptLanguageInstruction()} as unknown as T,...messages];
     if (typeof window === "undefined") return { messages, preset };
     const payload = await runChatPluginTransform("llm.request", {
         messages: messages as unknown as LlmRequestPayload["messages"],
@@ -946,7 +975,7 @@ export async function sendLLMRequest(
         includeReasoning?: boolean;
         /** 供调用方捕获模型思维链（reasoning）内容，不影响返回文本 */
         onReasoning?: (text: string) => void;
-        /** Structured Browser error diagnostics. */
+        /** Optional metadata for structured-output diagnostics; no raw content is exposed. */
         onResponseMeta?: (meta: { finishReason?: string; blockReason?: string; refusal?: boolean }) => void;
         appId?: string;
         translationCharacterId?: string;
@@ -995,16 +1024,29 @@ export async function sendLLMRequest(
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
     const detachExternalAbort = attachExternalAbort(llmAbort, options?.signal);
+    const diagnosticOperation = `API · ${options?.appId || "chat"}`;
+    let diagnosticFailureRecorded = false;
 
     try {
         const response = await fetchLlmPayload(request, { signal: llmAbort.signal });
 
         if (!response.ok) {
             const errorText = await response.text();
+            recordErrorDiagnostic({operation:diagnosticOperation,error:`API Error ${response.status}`,status:response.status,actualReturn:errorText});
+            diagnosticFailureRecorded = true;
             throw new ChatEngineError(`API Error ${response.status}: ${errorText}`);
         }
 
-        const data = await response.json();
+        const responseText = await response.text();
+        let data: unknown;
+        try { data = JSON.parse(responseText); }
+        catch (error) {
+            recordErrorDiagnostic({operation:diagnosticOperation,category:"parse",error:"模型接口返回不是合法 JSON",
+                expectedFormat:"API 标准 JSON 对象",actualReturn:responseText,
+                parseFailure:error instanceof Error ? error.message : String(error)});
+            diagnosticFailureRecorded = true;
+            throw new ChatEngineError("API 返回格式不正确：无法解析 JSON");
+        }
         const parsed = parseProviderResponse(request.providerKind, data);
         if (options?.onResponseMeta) {
             const detail = emptyResponseDetails(parsed.raw);
@@ -1045,6 +1087,10 @@ export async function sendLLMRequest(
                 safetyRatings: emptyDetails.safetyRatings,
                 fullData: JSON.stringify(data).slice(0, 1000),
             });
+            recordErrorDiagnostic({operation:diagnosticOperation,category:"parse",error:emptyDetails.message,
+                expectedFormat:"包含非空文字或工具调用的模型响应",actualReturn:responseText,
+                parseFailure:"未提取到有效模型输出"});
+            diagnosticFailureRecorded = true;
             throw new ChatEngineError(emptyDetails.message);
         }
 
@@ -1065,6 +1111,7 @@ export async function sendLLMRequest(
         });
 
         if (options?.skipOutputRegex) {
+            if (pluginPurpose !== "browser" && pluginPurpose !== "checkphone_browser") recordErrorDiagnostic({operation:diagnosticOperation,succeeded:true});
             return rawOutput;
         }
         // Apply Output Regex Filters
@@ -1073,13 +1120,18 @@ export async function sendLLMRequest(
             appTags: options?.appTags,
             followUpCount: options?.followUpCount,
         });
+        if (pluginPurpose !== "browser" && pluginPurpose !== "checkphone_browser") recordErrorDiagnostic({operation:diagnosticOperation,succeeded:true});
         return applyWithProtectedAvatarDecisionMarkers(
             rawOutput,
             protectedText => applyOutputRegex(protectedText, regexes, { macroEngine, activeTags }),
         );
     } catch (error: unknown) {
         if (error instanceof DOMException && (error as DOMException).name === "AbortError") {
+            recordErrorDiagnostic({operation:diagnosticOperation,error:"AI 回复超时（500秒）"});
             throw new ChatEngineError("AI 回复超时（500秒），请重试。");
+        }
+        if (!diagnosticFailureRecorded) {
+            recordErrorDiagnostic({operation:diagnosticOperation,error});
         }
         if (error instanceof ChatEngineError) throw error;
         const detail = error instanceof Error ? error.message : String(error);
@@ -1888,7 +1940,7 @@ export async function buildChatPromptMessages(
     const config = apiConfigs.find(c => c.id === activeSlot.apiConfigId);
     if (!config) throw new ChatEngineError(`API Configuration not found for ${character.name}.`);
 
-    const presets = loadPresets();
+    const presets = loadPresets(character.id);
     let preset = activeSlot.presetId ? presets.find(p => p.id === activeSlot.presetId) || null : null;
     if (!preset) preset = presets.find(p => p.builtIn) ?? null;
     const promptProfile = options?.promptProfile;

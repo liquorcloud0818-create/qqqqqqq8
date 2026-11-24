@@ -1,4 +1,6 @@
 "use client";
+import {OfflineMusicIconSetting} from "./offline-music-icon-setting";
+import { ChatCallArchivesPage } from "./chat-call-archives-page";
 
 import { loadCallFirstSpeaker, saveCallFirstSpeaker, type CallFirstSpeaker } from "@/lib/call-first-speaker";
 import {InspectionPermissionSettings} from "./inspection-permission-settings";
@@ -40,6 +42,7 @@ import {
     type GroupAdminAction,
 } from "@/lib/group-admin";
 import { clearChatOfflineTurns } from "@/lib/chat-offline-storage";
+
 import { canSetGroupNickname, groupMemberAvatar, groupMemberName } from "@/lib/group-chat-profile";
 import { removeChatSessionCompletely } from "@/lib/chat-session-remove";
 import { triggerBlacklistReaction, triggerDeleteFriendReaction } from "@/lib/friend-request-engine";
@@ -64,7 +67,7 @@ import { getSchemes, saveScheme, deleteScheme, type CSSScheme } from "@/lib/css-
 import { CustomStatusFrame } from "@/components/chat/custom-status-frame";
 import { KeyboardAutoSendDebounceItem } from "@/components/chat/keyboard-auto-send-debounce-item";
 import { SessionChatSoundsSection } from "@/components/chat/session-chat-sounds";
-import { ChevronRight, Image as ImageIcon, Video, Mic, UserMinus, UserPlus, Users, Pin, Ban, MessageSquare, Search, AlertCircle, Code, Laptop, Trash2, Smile, Sparkles, X, Play, Upload, Download, Save, FolderOpen, Camera, RefreshCw, UtensilsCrossed, type LucideIcon } from "lucide-react";
+import { ChevronRight, Image as ImageIcon, Video, Mic, UserMinus, UserPlus, Users, Pin, Ban, MessageSquare, Search, AlertCircle, Code, Laptop, Phone, Trash2, Smile, Sparkles, X, Play, Upload, Download, Save, FolderOpen, Camera, RefreshCw, UtensilsCrossed, type LucideIcon } from "lucide-react";
 import { BINDING_ACCENTS, CONTENT_APP_ACCENTS } from "@/lib/ui-accent-colors";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
 import { ConfirmDialog } from "@/components/ui/modal";
@@ -482,6 +485,7 @@ export function ChatSettingsPanel({
     // 流式生成：按会话区分（线上/线下），存 ChatSession 字段，默认关
     const [streamOnline, setStreamOnline] = useState(session.streamOnline === true);
     const [streamOffline, setStreamOffline] = useState(session.streamOffline === true);
+
     const defaultBilingualPrompt = session.isGroup ? DEFAULT_GROUP_CHAT_BILINGUAL_PROMPT : DEFAULT_CHAT_BILINGUAL_PROMPT;
     const defaultOfflineBilingualPrompt = session.isGroup ? DEFAULT_GROUP_OFFLINE_CHAT_BILINGUAL_PROMPT : DEFAULT_OFFLINE_CHAT_BILINGUAL_PROMPT;
     const [bilingualTranslationPrompt, setBilingualTranslationPrompt] = useState(session.bilingualTranslationPrompt || defaultBilingualPrompt);
@@ -509,6 +513,7 @@ export function ChatSettingsPanel({
     const [showSearch, setShowSearch] = useState(false);
     // TA 的电脑：翻看角色云端电脑（连接了角色电脑才显示入口）
     const [showComputer, setShowComputer] = useState(false);
+    const [showCallArchives, setShowCallArchives] = useState(false);
     const [searchQuery, setSearchQuery] = useState("");
     const [submittedSearchQuery, setSubmittedSearchQuery] = useState("");
     const [searchHistoryMessages, setSearchHistoryMessages] = useState<ChatMessage[]>([]);
@@ -1206,6 +1211,11 @@ export function ChatSettingsPanel({
                         <div className="menu-label-group"><span className="menu-label">TA 给我点外卖</span><span className="menu-desc">{allowCharacterTakeout ? `${userTakeoutLocation || "未填我的位置"} · ${characterTakeoutLocation || "未填 TA 的位置"}` : "关闭 · 设置双方位置后可开启"}</span></div>
                         <div className="menu-right"><span className="menu-desc mr-1">{allowCharacterTakeout ? "已开启" : "未开启"}</span><ChevronRight size={16} /></div>
                     </button>}
+                    <button className="menu-item" onClick={() => setShowCallArchives(true)}>
+                        <ChatInfoIcon icon={Phone} color={BINDING_ACCENTS.voice} />
+                        <div className="menu-label-group"><span className="menu-label">通话记录</span><span className="menu-desc">语音／视频文字归档</span></div>
+                        <div className="menu-right"><ChevronRight size={16} /></div>
+                    </button>
                     <button className="menu-item" onClick={openSearchPanel}>
                         <ChatInfoIcon icon={Search} color={BINDING_ACCENTS.api} />
                         <div className="menu-label-group"><span className="menu-label">查找聊天记录</span></div>
@@ -1588,6 +1598,7 @@ export function ChatSettingsPanel({
                                 />
                             </div>
                         </div>
+                        {!session.isGroup&&<OfflineMusicIconSetting/>}
                         {session.isGroup ? (
                         <div className="menu-item">
                             <ChatInfoIcon icon={Sparkles} color={BINDING_ACCENTS.preset} />
@@ -2175,6 +2186,7 @@ export function ChatSettingsPanel({
                 </div>
             )}
 
+            {showCallArchives && <ChatCallArchivesPage sessionId={session.id} onClose={() => setShowCallArchives(false)} />}
             {/* Sub-page: TA 的电脑 */}
             {showComputer && (
                 <CharacterComputerPage

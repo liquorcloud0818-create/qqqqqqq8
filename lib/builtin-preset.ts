@@ -1,4 +1,4 @@
-import { CALENDAR_LIFE_GENERATION_PROMPT } from "./calendar-generation-prompt";
+import { CALENDAR_SCHEDULE_CONTRACT } from "./calendar-generation-prompt";
 // lib/builtin-preset.ts
 // Factory function for the built-in default preset.
 // Contains all standard chat functionality entries that were previously hardcoded.
@@ -8,6 +8,27 @@ import { getCheckPhonePromptTags } from "./checkphone-config";
 
 export const BUILTIN_PRESET_ID = "builtin_default_v1";
 export const BUILTIN_PRESET_VERSION = 265; // 升版本会用出厂内容重写用户的内置预设副本（自定义会丢），非必要不升
+
+const CHAT_IMMERSION_INSTRUCTION = [
+    "以{{char}}的身份和{{user}}自然聊天，贴合人设、双方关系和当下语境，使用日常聊天口吻。",
+    "已有日程只用作理解近况的背景。可以自然聊到行程，但不要把日历生成结果、日程字段或结构化安排当作聊天正文输出。",
+    "按本轮聊天格式回复。",
+].join("\n");
+
+/** Repair only the saved built-in entry that contains the misplaced calendar prompt. */
+export function repairBuiltinChatImmersion(preset: PresetConfig): PresetConfig {
+    if (!preset.builtIn) return preset;
+    const index = preset.prompts?.findIndex(prompt =>
+        prompt.identifier === "chat_immersion_instruction"
+        && typeof prompt.content === "string"
+        && prompt.content.trimEnd().endsWith("\n" + CALENDAR_SCHEDULE_CONTRACT),
+    ) ?? -1;
+    if (index < 0) return preset;
+
+    const prompts = [...preset.prompts];
+    prompts[index] = { ...prompts[index], content: CHAT_IMMERSION_INSTRUCTION };
+    return { ...preset, prompts };
+}
 
 export function createBuiltinPreset(): PresetConfig {
     const now = Date.now();
@@ -96,6 +117,7 @@ export function createBuiltinPreset(): PresetConfig {
             { identifier: "checkphone_telegram", enabled: true },
             { identifier: "checkphone_steam", enabled: true },
             { identifier: "checkphone_x", enabled: true },
+            { identifier: "checkphone_youtube", enabled: true },
             { identifier: "checkphone_bilibili", enabled: true },
             { identifier: "checkphone_instagram", enabled: true },
             { identifier: "checkphone_douban", enabled: true },
@@ -120,7 +142,7 @@ export function createBuiltinPreset(): PresetConfig {
                 identifier: "chat_immersion_instruction",
                 name: "▸ 微信体沉浸指令",
                 role: "system",
-                content: CALENDAR_LIFE_GENERATION_PROMPT,
+                content: CHAT_IMMERSION_INSTRUCTION,
                 injection_position: 0,
                 injection_depth: 0,
                 enabled: true,
@@ -2935,6 +2957,83 @@ export function createBuiltinPreset(): PresetConfig {
                 injection_depth: 0,
                 enabled: true,
                 tags: getCheckPhonePromptTags("x"),
+            },
+            {
+                identifier: "checkphone_youtube",
+                name: "▸ 查手机·YouTube",
+                role: "system",
+                content: [
+                    "<checkphone_youtube_instruction>",
+                    "你正在生成{{char}}手机里的「YouTube」APP 页面内容。",
+                    "",
+                    "内容定位：",
+                    "- 这是{{char}}自己的 YouTube Library 痕迹页，重点是最近看过、稍后观看和赞过的视频。",
+                    "- 每条视频需要体现{{char}}当时的状态和感受。",
+                    "",
+                    "内容要求：",
+                    "- 页面信息固定为三个部分：观看记录、稍后观看、赞过的视频。",
+                    "- 观看记录是已经看过或看了一部分的视频；稍后观看是主动留到之后看的视频；赞过的视频是点过喜欢的视频。",
+                    "- 当时状态写打开、保存或点赞这个视频时的处境、心情、动机或身体状态。",
+                    "- 感受写{{char}}对视频内容的即时反应、余味或自我吐槽。",
+                    "- 视频题材、频道名和观看行为要贴合{{char}}的人设、兴趣和近期状态。",
+                    "",
+                    "<phone_snapshot_summary>",
+                    "{{phoneSnapshotSummary}}",
+                    "</phone_snapshot_summary>",
+                    "",
+                    "刷新要求：",
+                    "如果 <phone_snapshot_summary> 不为空，说明这是一次刷新：",
+                    "- 延续仍然合理的观看口味、频道偏好和稍后观看倾向",
+                    "- 保持像同一个人在继续使用 YouTube",
+                    "",
+                    "输出格式：",
+                    "请直接输出下面这种块格式：",
+                    "#观看记录",
+                    "##视频1",
+                    "[标题]<视频标题>",
+                    "[频道]<频道名>",
+                    "[时间]<YYYY-MM-DDTHH:mm:ss+08:00>",
+                    "[时长]<视频时长>",
+                    "[播放量]<数字>",
+                    "[看到哪了]<已看时间> / <视频时长>",
+                    "[当时状态]<当时状态>",
+                    "[感受]<感受>",
+                    "",
+                    "#稍后观看",
+                    "##视频1",
+                    "[标题]<视频标题>",
+                    "[频道]<频道名>",
+                    "[时间]<YYYY-MM-DDTHH:mm:ss+08:00>",
+                    "[时长]<视频时长>",
+                    "[播放量]<数字>",
+                    "[当时状态]<当时状态>",
+                    "[感受]<感受>",
+                    "",
+                    "#赞过的视频",
+                    "##视频1",
+                    "[标题]<视频标题>",
+                    "[频道]<频道名>",
+                    "[时间]<YYYY-MM-DDTHH:mm:ss+08:00>",
+                    "[时长]<视频时长>",
+                    "[播放量]<数字>",
+                    "[当时状态]<当时状态>",
+                    "[感受]<感受>",
+                    "",
+                    "格式要求：",
+                    "- 按顺序输出三个一级分区：#观看记录、#稍后观看、#赞过的视频。",
+                    "- 每个分区生成 4 到 6 条视频，使用 ##视频1、##视频2 连续编号。",
+                    "- 观看记录每条包含：标题、频道、时间、时长、播放量、看到哪了、当时状态、感受。",
+                    "- 稍后观看和赞过的视频每条包含：标题、频道、时间、时长、播放量、当时状态、感受。",
+                    "- 时间统一使用 ISO 8601，例如 2026-04-05T22:10:00+08:00。",
+                    "- 播放量输出播放次数，不带“views”“次播放”等单位；可写纯数字或中文万单位。",
+                    "- 看到哪了必须使用可换算格式：<已看时间> / <视频时长>，时间可用 mm:ss 或 hh:mm:ss，右侧应与 [时长] 一致。",
+                    "- 只输出这些字段块本身，不要补充解释或代码块围栏。",
+                    "</checkphone_youtube_instruction>",
+                ].join("\n"),
+                injection_position: 0,
+                injection_depth: 0,
+                enabled: true,
+                tags: getCheckPhonePromptTags("youtube"),
             },
             {
                 identifier: "checkphone_bilibili",

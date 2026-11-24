@@ -1,3 +1,4 @@
+import { chatGiftSourceLabel } from "./chat-gift-label";
 import { forwardedChatPrompt } from "./chat-forward";
 import { filterUserIdentityForCharacter, scopeUserIdentity, commonUserRelationship } from "./user-knowledge";
 import { resolveUserIdentity } from "./settings-storage";
@@ -152,6 +153,7 @@ type PromptBlock = {
     marker: string;
     fromHistory?: boolean;
     liveAudio?: string;
+    imageUrls?: string[];
     imageUrl?: string;      // vision: image URL/data URL attached to this prompt block
     reasoning?: string;
     openRouterReasoningDetails?: unknown[];
@@ -437,12 +439,12 @@ function getMarkerContent(
             return userPersonaText;
         case "worldInfoBefore": {
             if (wbBeforeEntries.length === 0) return null;
-            const sorted = [...wbBeforeEntries].sort((a, b) => (a.insertion_order ?? 50) - (b.insertion_order ?? 50));
+            const sorted = wbBeforeEntries;
             return sorted.map(e => regexGroups ? applyWorldInfoRegex(e.content, regexGroups, regexCtx) : e.content).join("\n\n");
         }
         case "worldInfoAfter": {
             if (wbAfterEntries.length === 0) return null;
-            const sorted = [...wbAfterEntries].sort((a, b) => (a.insertion_order ?? 50) - (b.insertion_order ?? 50));
+            const sorted = wbAfterEntries;
             return sorted.map(e => regexGroups ? applyWorldInfoRegex(e.content, regexGroups, regexCtx) : e.content).join("\n\n");
         }
         case "calendarSchedule":
@@ -578,6 +580,7 @@ function pushChronologicalShortTermBlocks(params: {
             marker: `History [${item.historyIndex}]`,
             fromHistory: true,
             imageUrl,
+            imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
         });
 
@@ -876,6 +879,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         });
 
         // World book at-depth entries (position=4) — injected at specific chat depth
+        let worldbookDepthOrder = 0;
         wbAtDepthEntries.forEach(entry => {
             let content = engine.expand(entry.content);
             content = postProcessTrim(content).trim();
@@ -885,7 +889,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 text: content,
                 role: entry.role === 1 ? "user" : (entry.role === 2 ? "assistant" : "system"),
                 depth: entry.depth ?? 4,
-                order: entry.insertion_order ?? 50,
+                order: 50 + worldbookDepthOrder++,
                 marker: `WB: ${entry.key}`,
             });
         });
@@ -1046,6 +1050,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 marker: `History [${distFromBottom}]`,
                 fromHistory: true,
                 imageUrl,
+                imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
             });
 
@@ -1094,11 +1099,11 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                !finalPayload[finalPayload.length - 1].toolCalls?.length &&
                finalPayload[finalPayload.length - 1].role !== "tool");
 
-        if (b.imageUrl) {
+        if (b.imageUrl || b.imageUrls?.length) {
             // Vision message: build multi-part content with image (never merged)
             const parts: LLMContentPart[] = [];
             if (processedText) parts.push({ type: "text", text: processedText });
-            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: /实况视频/.test(b.text)?"high":"low" } });
+            for(const url of [...(b.imageUrl?[b.imageUrl]:[]),...(b.imageUrls||[])]) parts.push({ type: "image_url", image_url: { url, detail: /实况视频/.test(b.text)?"high":"low" } });
             if(b.liveAudio)parts.push({type:"input_audio",input_audio:{data:b.liveAudio,format:"wav"}});
             finalPayload.push({
                 role: b.role,
@@ -1197,10 +1202,10 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
             if (d?.takeoutOrderId) return `[外卖${deliveredWhenSent ? "已送达" : "正在配送"}:${d.takeoutShop || "店铺"}:${d.takeoutItems || giftName}:${d.takeoutDestination || "用户所在地"}:${d.giftPriceLabel || ""}]`;
             if (d?.label === "外卖卡") return `[外卖${deliveredWhenSent ? "已送达" : "正在配送"}:${d.takeoutShop || d.giftMerchantLabel || "店铺"}:${d.takeoutItems || giftName}:${d.takeoutDestination || "收餐地址"}:${d.giftPriceLabel || ""}]`;
             return isGroup && d?.recipientName
-                ? `[礼物:${giftName}:${d.recipientName}]`
+                ? `[${chatGiftSourceLabel(d)}:${giftName}:${d.recipientName}]`
                 : d?.shoppingGiftId || d?.shoppingOrderId
-                    ? `[礼物${deliveredWhenSent ? "已送达" : "尚未送达"}:${giftName}:${d.recipientName || "对方"}]`
-                    : `[礼物:${giftName}]`;
+                    ? `[${chatGiftSourceLabel(d)}${deliveredWhenSent ? "已送达" : "尚未送达"}:${giftName}:${d.recipientName || "对方"}]`
+                    : `[${chatGiftSourceLabel(d)}:${giftName}]`;
         }
         case "payment_request":
             return formatShoppingPaymentRequestHistory({
@@ -1259,6 +1264,7 @@ export function formatRichMediaForHistory(msg: ChatMessage, userName: string, ch
                 title: d?.xiaohongshuTitle,
                 body: d?.xiaohongshuBody,
                 description: d?.xiaohongshuDescription,
+                comments: d?.xiaohongshuComments,
             });
         case "accept_red_packet":
             if (isGroup && d?.claimer && d?.owner) return `[${d.claimer}领取了${d.owner}的红包]`;
@@ -1771,6 +1777,7 @@ function pushGroupChronologicalShortTermBlocks(params: {
             marker: `History [${item.historyIndex}]`,
             fromHistory: true,
             imageUrl,
+            imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
         });
     });
@@ -1801,6 +1808,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     const userIdentity = rawUserIdentity ? scopeUserIdentity(rawUserIdentity, commonUserRelationship(members.map(m => currentCharacters.find(c=>c.id===m.character.id) || m.character),rawUserIdentity.id)) : rawUserIdentity;
     const resolvedUserName = userIdentity?.name || userName;
     const blocks: PromptBlock[] = [];
+    blocks.push({ role: "system", depth: 0, order: 100000, marker: "group_finance_rules", text: "群聊只支持红包和指定收款人的转账，不支持代付、礼物和外卖。拼手气红包发起人也可领取，每人一次，份数领完即可有人没领到；无需安排全员自动争抢，不得输出退回群红包。领取金额由系统按真实币种分配，禁止自己指定或编造领取金额。转账只有收款人可以收款或拒收。群内音乐卡、APP快照是全体成员可阅读的共同分享内容，按各自已有认知理解，不因分享暴露作者隐藏身份。" });
     const timeAware = resolveTimeAware(input.timeAware);
     const groupTimeContext = input.timeContext
         ?? buildGroupTimeContext(members.map(member => ({
@@ -1870,7 +1878,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                 atDepthInjections.push({ entry, engine: bookEngine });
             });
             const renderJoined = (entries: WorldBookEntry[]): string => {
-                const sorted = [...entries].sort((a, b) => (a.insertion_order ?? 50) - (b.insertion_order ?? 50));
+                const sorted = entries;
                 return postProcessTrim(bookEngine.expand(
                     sorted.map(e => applyWorldInfoRegex(e.content, regexes, { macroEngine: bookEngine, activeTags })).join("\n\n"),
                 )).trim();
@@ -2012,6 +2020,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
         });
     }
     // 2.6 at-depth 世界书条目(独享+共享,均已去重):照单聊规则插入聊天历史对应深度
+    let groupWorldbookDepthOrder = 0;
     for (const inj of atDepthInjections) {
         let content = inj.engine.expand(inj.entry.content);
         content = postProcessTrim(content).trim();
@@ -2021,7 +2030,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             text: content,
             role: inj.entry.role === 1 ? "user" : (inj.entry.role === 2 ? "assistant" : "system"),
             depth: inj.entry.depth ?? 4,
-            order: inj.entry.insertion_order ?? 50,
+            order: 50 + groupWorldbookDepthOrder++,
             marker: `WB: ${inj.entry.key}`,
         });
     }
@@ -2256,6 +2265,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                 marker: `History [${distFromBottom}]`,
                 fromHistory: true,
                 imageUrl,
+                imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
             });
         });
@@ -2283,11 +2293,11 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             !finalPayload[finalPayload.length - 1].toolCalls?.length &&
             finalPayload[finalPayload.length - 1].role !== "tool";
 
-        if (b.imageUrl) {
+        if (b.imageUrl || b.imageUrls?.length) {
             // Vision message: build multi-part content with image (never merged)
             const parts: LLMContentPart[] = [];
             if (processedText) parts.push({ type: "text", text: processedText });
-            parts.push({ type: "image_url", image_url: { url: b.imageUrl, detail: /实况视频/.test(b.text)?"high":"low" } });
+            for(const url of [...(b.imageUrl?[b.imageUrl]:[]),...(b.imageUrls||[])]) parts.push({ type: "image_url", image_url: { url, detail: /实况视频/.test(b.text)?"high":"low" } });
             if(b.liveAudio)parts.push({type:"input_audio",input_audio:{data:b.liveAudio,format:"wav"}});
             finalPayload.push({
                 role: b.role,
