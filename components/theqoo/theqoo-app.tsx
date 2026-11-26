@@ -1,8 +1,8 @@
 "use client";
 import {TextImage} from "@/components/media/text-image";
 import { GroupShareTargets } from "@/components/chat/group-share-targets";
-import {openSharedChatSession} from '@/lib/chat-notification-events';
 
+import { openSharedChatSession } from '@/lib/chat-notification-events';
 import { resolveChatShareSession } from '@/lib/chat-share-targets';
 
 import {useSnapshotNavigation} from "@/lib/shared-snapshot-navigation";
@@ -16,7 +16,7 @@ import { ensureSettingsStorageHydrated } from "@/lib/settings-storage";
 import { hydrateKvDb } from "@/lib/kv-db";
 import { migrateLegacyTheqooTranslator } from "@/lib/theqoo-translation-migration";
 import { loadCharacters } from "@/lib/character-storage";
-import { createOrGetSession, pushChatMessage } from "@/lib/chat-storage";
+import { pushChatMessage } from "@/lib/chat-storage";
 import { generateImageFromConfiguredApi } from "@/lib/image-generation-service";
 import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "@/lib/chat-asset-storage";
@@ -66,7 +66,6 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
   onBusyChange?: (isBusy: boolean) => void;
   onIdle?: () => void;
 }) {
-  useEffect(()=>{const fn=(e:Event)=>{const n=(e as CustomEvent).detail;if(n.app==='theqoo'){setPostId(n.targetId);setPage('detail');}};window.addEventListener('social-notification-open',fn);return()=>window.removeEventListener('social-notification-open',fn);},[]);
   const [state, setState] = useState<TheqooState>(() => loadTheqooState());
   const [category, setCategory] = useState("전체");
   const [page, setPage] = useState<Page>("home");
@@ -205,7 +204,7 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
         ],
       }));
       setCategory("전체");
-      onNotice?.(processPending ? `已随机刷新 ${rows.length} 条帖子${followupsFailed ? "；旧帖的后续讨论生成失败，下次刷新还会尝试。" : "，待回复评论已处理。"}` : `已按关键词生成 ${rows.length} 条帖子。`);
+      onNotice?.(processPending ? `已随机刷新 ${rows.length} 条帖子${followupsFailed ? "；旧帖的后续讨论生成失败，下次刷新还会尝试。" : "。"}` : `已按关键词生成 ${rows.length} 条帖子。`);
     } catch (error) {
       onNotice?.(error instanceof Error ? `操作失败：${error.message}` : "刷新失败，请重试。");
     } finally {
@@ -227,13 +226,13 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
 
   const loadMoreComments = async () => {
     const post = selected;
-    if (!post || (!post.comments.length && !post.authoredByUser) || busyRef.current || moreBusyRef.current || post.comments.some(c => c.authoredByUser && c.pendingRefresh)) return;
+    if (!post || (!post.comments.length && !post.authoredByUser) || busyRef.current || moreBusyRef.current) return;
     moreBusyRef.current = true;
     setMoreCommentsPostId(post.id);
     try {
       const extra = await generateTheqooMoreComments(post, state.worldBookIds, state.translationEnabled, state.forumLanguage);
       setState(s => ({ ...s, posts: s.posts.map(item => item.id === post.id
-        ? { ...item, comments: [...item.comments, ...extra] } : item) }));
+        ? { ...item, comments: [...item.comments.map(c => c.pendingRefresh && post.comments.some(old => old.id === c.id && old.pendingRefresh) ? {...c, pendingRefresh: false} : c), ...extra] } : item) }));
       onNotice(extra.length ? `已加载 ${extra.length} 条新评论` : "本次没有新的评论");
     } catch (error) {
       onNotice?.(error instanceof Error ? `操作失败：${error.message}` : "评论加载失败，请重试。");
@@ -417,9 +416,9 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
 
   const shareTo = (characterId: string) => {
     if (!selected) return;
-    const session = createOrGetSession(characterId);
-    const snapshot = { ...selected, images: imagesOf(selected).map(image => ({ ...image })), imageRef: undefined, comments: selected.comments.map(c => ({ ...c })), translationMode: state.translationMode, translationEnabled: state.translationEnabled };
-    const comments = [...snapshot.comments].sort((a, b) => b.original.length - a.original.length).slice(0, 5);
+    const session = resolveChatShareSession(characterId);
+    const snapshot = { ...selected, images: imagesOf(selected).map(image => ({ ...image })), imageRef: undefined, comments: selected.comments.slice(0, 10).map(c => ({ ...c })), translationMode: state.translationMode, translationEnabled: state.translationEnabled };
+    const comments = snapshot.comments;
     const bilingualHeader = state.translationEnabled
       ? `原文标题：${selected.titleOriginal}\n中文标题：${selected.titleTranslated}\n原文正文：${selected.bodyOriginal}\n中文正文：${selected.bodyTranslated}`
       : `标题：${selected.titleTranslated || selected.titleOriginal}\n正文：${selected.bodyTranslated || selected.bodyOriginal}`;
@@ -534,13 +533,11 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
         {(selected.comments.length > 0 || selected.authoredByUser) && <button
           type="button"
           className={styles.loadMoreComments}
-          disabled={busy || moreCommentsPostId !== null || selected.comments.some(c => c.authoredByUser && c.pendingRefresh)}
+          disabled={busy || moreCommentsPostId !== null}
           onClick={() => void loadMoreComments()}
         >{moreCommentsPostId === selected.id
           ? t("댓글 불러오는 중…", "正在加载评论…")
-          : selected.comments.some(c => c.authoredByUser && c.pendingRefresh)
-            ? t("다음 새로고침 후 더 보기", "下次刷新后可查看更多")
-            : t("댓글 더 보기", "查看更多评论")}</button>}
+          : t("댓글 더 보기", "查看更多评论")}</button>}
       </main>
       <form className={styles.commentComposer} onSubmit={sendComment}>
         <input value={commentText} onChange={e => setCommentText(e.target.value)} placeholder={state.translationEnabled ? t("댓글을 입력하세요…", "写下评论…中文或韩文都可以") : t("중국어로 댓글을 입력하세요…", "写下评论…关闭翻译时请直接输入中文")} />
@@ -595,7 +592,7 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
 
     {shareOpen && selected && <div className={styles.overlay} onClick={() => setShareOpen(false)}><div className={styles.dialog} onClick={e => e.stopPropagation()}>
       <div className={styles.dialogTitle}>{t("Chat으로 공유", "分享到 Chat")}<button onClick={() => setShareOpen(false)}><X size={20} /></button></div>
-      <div className={styles.recipientList}>{characters.map(char => <button key={char.id} onClick={() => shareTo(char.id)}>{char.name}<ChevronRight size={17} /></button>)}{!characters.length && <p>{t("연락처가 없습니다.", "还没有角色联系人。")}</p>}</div>
+      <GroupShareTargets onSelect={shareTo}/><div className={styles.recipientList}>{characters.map(char => <button key={char.id} onClick={() => shareTo(char.id)}>{char.name}<ChevronRight size={17} /></button>)}{!characters.length && <p>{t("연락처가 없습니다.", "还没有角色联系人。")}</p>}</div>
     </div></div>}
 
     {imageEditor && selected && <div className={styles.overlay} onClick={() => setImageEditor(false)}><div className={styles.dialog} onClick={e => e.stopPropagation()}>

@@ -1,4 +1,5 @@
 import { autoArchiveEndedCall } from './chat-call-archives';
+import { withoutFaceActionQuote } from './chat-face-to-face';
 import { chatGiftSourceLabel } from './chat-gift-label';
 import type { SocialMedia } from './social-media';
 import {restoreChatListEntry} from './chat-list-entry';
@@ -47,6 +48,11 @@ export type ChatContact = {
 export type ChatCharacterOutputLanguage = "persona" | "zh" | "ko" | "ja" | "en";
 
 export type ChatSession = {
+    faceToFaceEnabled?: boolean;
+    faceToFaceActions?: boolean;
+    faceToFaceActionPrompt?: string;
+    faceToFaceActionColor?: string;
+    faceToFaceActionSize?: number;
     id: string;
     contactId: string;
     lastMessageId?: string;
@@ -129,6 +135,8 @@ export type NativeToolCallRecord = { id: string; name: string; args: Record<stri
 export type NativeToolResultRecord = { toolCallId: string; name: string; content: string };
 
 export type ChatMessage = {
+    faceToFaceMode?: true;
+    faceToFaceKind?: "speech" | "action";
     id: string;
     sessionId: string;
     role: ChatMessageRole;
@@ -286,6 +294,8 @@ export type ChatMessage = {
         xiaohongshuCoverIcon?: string;
         xiaohongshuTone?: string;
         callDuration?: string;    // 通话时长（如 05:23）
+        voiceTextExpanded?: boolean; // 本地语音原文展开状态，随消息删除
+        voiceTextEdited?: boolean; // 保留单条语音文字的手动修改，不被原始回复投影覆盖
         voiceDuration?: number;   // 语音条时长（秒）
         synthesizedFromText?: string; // 语音条当前音频对应的合成文本
         memoryContent?: string;   // 记忆写入内容
@@ -419,6 +429,7 @@ export function resolveMeetingInviteCardConfig(settings?: ChatAppSettings): Meet
 }
 
 export type ChatAppSettings = {
+    callVisualAppearance?: import('./chat-call-appearance').CallVisualSettings;
     globalAppBackground?: string; // base64 or URL
     /** 私聊内“我的头像”默认值；单独会话头像优先 */
     globalChatUserAvatar?: string;
@@ -1499,7 +1510,7 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     createdAt?: string;
 }): ChatMessage {
     let newMsg: ChatMessage = {
-        ...msg,
+        ...(msg.mediaType === "quote" ? withoutFaceActionQuote(msg, _messagesCache.filter(message => message.sessionId === msg.sessionId)) : msg),
         id: createMessageId(),
         createdAt: msg.createdAt || new Date().toISOString(),
         order: getNextMessageOrder(msg.sessionId),
@@ -2325,30 +2336,23 @@ export async function persistMessageVoiceAudio(
     messageId: string,
     mediaUrl: string,
     synthesizedFromText: string,
+    voiceDuration?: number,
 ): Promise<void> {
+    // All hydrated messages are cached across sessions. Never recreate a deleted message.
+    const original = _messagesCache.find(m => m.id === messageId);
+    if (!original || original.mediaType !== "audio" || original.isRetracted) throw new Error("语音消息已不存在");
+    const withAudio = (m: ChatMessage): ChatMessage => ({
+        ...m, mediaUrl, mediaData: { ...m.mediaData, synthesizedFromText, voiceDuration },
+    });
+    // Await the actual write before replacing the old audio in memory.
+    const next = withAudio(original);
+    await chatDb.messages.put(next);
     const idx = _messagesCache.findIndex(m => m.id === messageId);
-    if (idx !== -1) {
-        const next = {
-            ..._messagesCache[idx],
-            mediaUrl,
-            mediaData: { ..._messagesCache[idx].mediaData, synthesizedFromText },
-        };
-        _messagesCache[idx] = next;
-        dbPutMessage(next);
-        return;
-    }
-    try {
-        const stored = await chatDb.messages.get(messageId);
-        if (stored) {
-            await chatDb.messages.put({
-                ...stored,
-                mediaUrl,
-                mediaData: { ...stored.mediaData, synthesizedFromText },
-            });
-        }
-    } catch (err) {
-        console.warn("[ChatDB] persist voice audio failed:", err);
-    }
+    if (idx < 0 || _messagesCache[idx].isRetracted || _messagesCache[idx].mediaType !== "audio") throw new Error("语音消息已不存在");
+    const current = _messagesCache[idx];
+    const merged = current === original ? next : withAudio(current);
+    if (current !== original) dbPutMessage(merged);
+    _messagesCache[idx] = merged;
 }
 
 export function updateChatMessage(
@@ -2481,6 +2485,8 @@ export function replaceMessageWithParts(
             sessionId: original.sessionId,
             role: original.role,
             content: parts[i].content,
+            faceToFaceMode: original.faceToFaceMode,
+            faceToFaceKind: original.faceToFaceKind,
             mediaType: parts[i].mediaType,
             origin: original.origin,
             mediaData: parts[i].mediaData,
@@ -2528,6 +2534,10 @@ export function replaceResponseBatchWithParts(
     },
 ): ChatMessage[] {
     if (parts.length === 0) return [];
+    if (parts.some(part => part.mediaType === "quote")) {
+        const history = _messagesCache.filter(message => message.sessionId === sessionId);
+        parts = parts.map(part => withoutFaceActionQuote(part, history));
+    }
 
     const batchMessages = _loadAllMessages()
         .filter(m => m.sessionId === sessionId && m.responseBatchId === responseBatchId)
@@ -2549,6 +2559,8 @@ export function replaceResponseBatchWithParts(
         sessionId,
         role: firstMessage.role,
         content: part.content,
+        faceToFaceMode: firstMessage.faceToFaceMode,
+        faceToFaceKind: firstMessage.faceToFaceMode ? (part.content.startsWith("【现场动作】") && part.content.endsWith("【/现场动作】") ? "action" : "speech") : undefined,
         mediaType: part.mediaType,
         origin: firstMessage.origin,
         mediaData: part.mediaData,
@@ -2635,6 +2647,8 @@ export function replaceGroupResponseRound(
     editableResponseText: string,
     messages: Array<{
         content: string;
+        faceToFaceMode?: true;
+        faceToFaceKind?: ChatMessage["faceToFaceKind"];
         mediaType?: ChatMessage["mediaType"];
         mediaData?: ChatMessage["mediaData"];
         rawResponseText?: string;
@@ -2650,6 +2664,10 @@ export function replaceGroupResponseRound(
     }>,
 ): ChatMessage[] {
     if (messages.length === 0) return [];
+    if (messages.some(message => message.mediaType === "quote")) {
+        const history = _messagesCache.filter(message => message.sessionId === sessionId);
+        messages = messages.map(message => withoutFaceActionQuote(message, history));
+    }
 
     const roundMessages = _loadAllMessages()
         .filter(m => m.sessionId === sessionId && m.responseRoundId === responseRoundId)
@@ -2671,6 +2689,8 @@ export function replaceGroupResponseRound(
         sessionId,
         role: firstMessage.role,
         content: msg.content,
+        faceToFaceMode: firstMessage.faceToFaceMode ?? messages.find(m=>m.faceToFaceMode)?.faceToFaceMode,
+        faceToFaceKind: msg.faceToFaceKind,
         mediaType: msg.mediaType,
         origin: firstMessage.origin,
         mediaData: msg.mediaData,

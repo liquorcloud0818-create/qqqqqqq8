@@ -1,4 +1,5 @@
 "use client";
+import {bubbleContextAnchor,placeChatContextMenu,type ContextMenuAnchor} from "./chat-context-menu-position";
 import {loadApiConfigs} from "@/lib/settings-storage";
 import { RecommendContactModal } from "./recommend-contact-modal";
 import { introductionCandidates, introduceContact } from "@/lib/contact-introduction";
@@ -19,7 +20,7 @@ import { loadManualCallGroups, saveManualCallGroup, removeManualCallGroup } from
 import { ManualCallDialog } from "./manual-call-dialog";
 import { VoiceFavoriteDialog, type FavoriteVoiceDraft } from "./voice-favorite-dialog";
 import { existingVoiceBlob } from "@/lib/voice-favorites";
-import { originalCallSpeech } from "@/lib/call-transcript";
+import { originalCallSpeech, displayCallSpeech, displayCallAction } from "@/lib/call-transcript";
 
 import { createForwardedChatRecord, forwardedChatPrompt } from "@/lib/chat-forward";
 import type { ForwardedChatRecord } from "@/lib/chat-forward";
@@ -36,12 +37,14 @@ import { parseAIResponse, type ParsedMessagePart } from "@/lib/rich-message-pars
 import { isKnownStickerLabel, findStickerByName } from "@/lib/sticker-data";
 import { findCustomStickerByName } from "@/lib/custom-sticker-storage";
 import { translateReasoningText } from "@/lib/reasoning-translate";
-import { MessageBubble, MediaDetailModal, prewarmStickerCache, BilingualTextBlock, isStandaloneHtmlPreviewContent, normalizeTextBubbleContent } from "./message-bubble";
+import { MessageBubble, MediaDetailModal, prewarmStickerCache, BilingualTextBlock, isStandaloneHtmlPreviewContent, normalizeTextBubbleContent, regenerateChatVoice } from "./message-bubble";
 import { GeneratedImageErrorDialog } from "./generated-image-error-dialog";
 import { PhotoInputModal, TextPhotoModal, VoiceRecordModal, RedPacketModal, LocationInputModal, SystemInstructionModal } from "./rich-input-modals";
 import { EmojiPanel, StickerPanel } from "./emoji-panel";
 import { StickerSearchSuggest } from "./sticker-search-suggest";
 import { StateValuesPanel } from "./state-values-panel";
+import {FACE_SCENE_ID,faceActionText,parseUserFaceAction,canQuoteChatMessage} from "@/lib/chat-face-to-face";
+import { ChatStateDialog } from "./chat-state-dialog";
 import { generateChatCompletion, generateOfflineChatCompletion, flattenCompletionResult, ChatEngineError } from "@/lib/chat-engine";
 import { offlineSpeakerMap } from "@/lib/offline-speakers";
 import { RotateCcw, Volume2 } from "lucide-react";
@@ -150,7 +153,8 @@ function isCallSysMsg(msg: ChatMessage): boolean {
 const ACTION_MEDIA_TYPES = new Set(["poke", "accept_red_packet", "decline_red_packet", "accept_transfer", "decline_transfer", "accept_payment_request", "decline_payment_request", "group_admin_notice"]);
 // 拍一拍/群管理通知/通话留痕渲染成灰色系统小字，没有 💭 面板入口——
 // 状态栏/内心独白/状态值挂上去会被显示层吞掉，挂载时必须跳过它们
-function canCarryFoldedPanel(part: { content?: string; mediaType?: ChatMessage["mediaType"] }): boolean {
+function canCarryFoldedPanel(part: { content?: string; mediaType?: ChatMessage["mediaType"]; faceToFaceAction?: boolean }): boolean {
+    if(part.faceToFaceAction||part.content?.startsWith("【现场动作】"))return false;
     if (part.mediaType === "poke" || part.mediaType === "group_admin_notice") return false;
     return !CALL_SYS_RE.test(part.content || "");
 }
@@ -521,6 +525,15 @@ function formatKktChatClock(dateStr: string): string {
     return `${hour % 12 || 12}:${String(date.getMinutes()).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
 }
 
+function chatQuotePreview(message: ChatMessage): string {
+    if (message.mediaType === "audio") {
+        const raw = message.mediaData?.label || message.mediaData?.synthesizedFromText || message.content || "";
+        const speech = displayCallSpeech(originalCallSpeech(raw));
+        return speech && !/^\[?语音(?:消息)?\]?$/.test(speech) ? `[语音] ${speech}` : "[语音]";
+    }
+    return splitBilingualText(message.content)?.original || message.content;
+}
+
 function KktDateDivider({ dateTime }: { dateTime: string }) {
     return (
         <div className="chat-date-divider-row flex justify-center w-full">
@@ -588,12 +601,7 @@ type OfflineActionTarget = {
     role: "user" | "assistant";
 };
 
-type ContextMenuAnchor = {
-    x: number;
-    y: number;
-    top: number;
-    bottom: number;
-};
+
 
 type RenderChatMessage = ChatMessage & {
     displayProjected?: boolean;
@@ -736,6 +744,8 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     showStickerPanel: boolean;
     showPlusMenu: boolean;
     customPlusActions: RegisteredCustomAppChatPlusAction[];
+    faceToFaceEnabled?: boolean;
+    onToggleFaceToFace?: () => void;
     onClearQuote: () => void;
     onToggleOfflineMode: () => void;
     onClosePanels: () => void;
@@ -768,6 +778,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     showStickerPanel,
     showPlusMenu,
     customPlusActions,
+    faceToFaceEnabled,onToggleFaceToFace,
     onClearQuote,
     onToggleOfflineMode,
     onClosePanels,
@@ -851,6 +862,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     );
     const suggestEnabled = !memberInputLocked && !panelOpen && !suggestClosed && inputText.trim().length > 0;
     const plusMenuItems = [
+        ...(onToggleFaceToFace?[{icon:<Users size={22} strokeWidth={1.5} color={faceToFaceEnabled?"#F3CA52":"var(--c-text)"}/>,label:"线上走线下",active:!!faceToFaceEnabled,onClick:onToggleFaceToFace}]:[]),
         ...(!isGroup ? [{icon: <Users size={22} strokeWidth={1.5}/>, label: "推荐好友名片", onClick: () => onOpenRichModal("recommend_contact")}] : []),
         ...(!isGroup&&characterId?[{icon:<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M10 18h4"/></svg>,label:"让TA查手机",onClick:()=>window.dispatchEvent(new CustomEvent('reverse-invite',{detail:{owner:characterId}}))}]:[]),
         { icon: <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--c-text)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" /></svg>, label: "照片墙", onClick: () => onOpenRichModal("photo") },
@@ -875,7 +887,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
     ];
 
     return (
-        <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input" data-reverse-control={reverseControl?.paused?"true":undefined}>
+        <div className="chat-input-bar chat-room-main-pane flex flex-col" data-ui="input" data-face-to-face-active={faceToFaceEnabled && !isSpectator ? "true" : undefined} data-reverse-control={reverseControl?.paused?"true":undefined}>
             <ReverseComposerStatus/>
             {theaterMode && (
                 <div className="chat-theater-mode-strip" role="status">
@@ -904,7 +916,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             {quotingMessage && (
                 <div className="chat-quote-bar">
                     <div className="flex-1 ts-12 text-[var(--c-icon)] overflow-hidden text-ellipsis whitespace-nowrap">
-                        引用 {quotingMessage.role === "user" ? "你" : characterName}: {quotingMessage.content.slice(0, 40)}
+                        引用 {quotingMessage.role === "user" ? "你" : characterName}: {chatQuotePreview(quotingMessage).slice(0, 40)}
                     </div>
                     <button onClick={onClearQuote} className="ui-bare-btn text-[var(--c-icon)] ts-16 leading-none p-[2px]">✕</button>
                 </div>
@@ -960,7 +972,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                     ? "写下希望他们下一轮怎么聊……"
                     : (textInputDisabled
                         ? `禁言中，剩余${Math.ceil(muteRemainingMs / 60000)}分钟`
-                        : (theaterMode ? "写下番外指令..." : undefined))}
+                        : (theaterMode ? "写下番外指令..." : faceToFaceEnabled ? "台词直接输入，动作用【…】" : undefined))}
             />
 
             <div className="chat-input-actions">
@@ -981,7 +993,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
                 <button onClick={onToggleStickerPanel} disabled={memberInputLocked} className="ui-bare-btn text-[var(--c-text)]" style={memberInputLocked ? { opacity: 0.35 } : undefined}>
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M15.5 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5L15.5 3Z" /><polyline points="14 3 14 8 21 8" /><path d="M8 13h0" /><path d="M16 13h0" /><path d="M10 17c.5.3 1.2.5 2 .5s1.5-.2 2-.5" /></svg>
                 </button>
-                <button onClick={onTogglePlusMenu} disabled={memberInputLocked} className="ui-bare-btn text-[var(--c-text)]" style={memberInputLocked ? { opacity: 0.35 } : undefined}>
+                <button onClick={onTogglePlusMenu} data-chat-plus-trigger="" aria-label={faceToFaceEnabled && !isSpectator ? "更多操作，线上走线下已开启" : "更多操作"} title={faceToFaceEnabled && !isSpectator ? "线上走线下已开启" : "更多操作"} disabled={memberInputLocked} className="ui-bare-btn text-[var(--c-text)]" style={memberInputLocked ? { opacity: 0.35 } : undefined}>
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="16" /><line x1="8" y1="12" x2="16" y2="12" /></svg>
                 </button>
                 <button
@@ -1034,7 +1046,7 @@ const ChatTextInputBar = memo(forwardRef<ChatTextInputHandle, {
             {showPlusMenu && (
                 <div className="chat-plus-menu">
                     {plusMenuItems.map((item, i) => (
-                        <div key={`${item.label}-${i}`} onClick={item.onClick} className="chat-plus-menu-item flex flex-col items-center gap-1.5 cursor-pointer" {...(item.active ? { "data-active": "" } : {})}>
+                        <div key={`${item.label}-${i}`} onClick={item.onClick} className="chat-plus-menu-item flex flex-col items-center gap-1.5 cursor-pointer" {...(item.active ? { "data-active": "" } : {})} {...(item.label === "线上走线下" ? { "data-chat-mode": "face-to-face", role: "switch", "aria-label": item.label, "aria-checked": !!item.active, tabIndex: 0, onKeyDown: (event: React.KeyboardEvent) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); item.onClick(); } } } : {})}>
                             <div className="chat-plus-icon-box">
                                 {item.icon}
                             </div>
@@ -1266,6 +1278,7 @@ const OfflineTextInputBar = memo(forwardRef<OfflineTextInputHandle, React.Compon
 
 
 export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
+    const [, refreshFaceMode] = useState(0);
     const reverseControl=useReverseVisit();
     const reverseWindow=reverseControl?.messageWindows?.[session.id]?.join("|");
     useEffect(()=>{if(!reverseControl)return;const all=loadChatMessages(session.id);const ids=activeReverse()?.messageWindows?.[session.id];setMessages(ids?all.filter(m=>ids.includes(m.id)):all.slice(-50));},[session.id,reverseControl?.id,reverseWindow]);
@@ -1356,6 +1369,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     const [mediaDetailMsg, setMediaDetailMsg] = useState<ChatMessage | null>(null);
     // Quote reply
     const [quotingMessage, setQuotingMessage] = useState<ChatMessage | null>(null);
+    useEffect(() => { if (quotingMessage && !canQuoteChatMessage(quotingMessage)) setQuotingMessage(null); }, [quotingMessage]);
     // Emoji panel
     const [showEmojiPanel, setShowEmojiPanel] = useState(false);
     const [showStickerPanel, setShowStickerPanel] = useState(false);
@@ -1511,7 +1525,6 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             setReasoningTranslating(false);
         }
     };
-    const [voiceTextIds, setVoiceTextIds] = useState<Set<string>>(new Set());
     const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
     const [editingContent, setEditingContent] = useState("");
     const [editingResponseBatchId, setEditingResponseBatchId] = useState<string | null>(null);
@@ -1606,59 +1619,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setActiveOfflineTarget(target);
     };
 
-    const bubbleContextAnchor = (node: HTMLElement): ContextMenuAnchor => {
-        const rect = node.getBoundingClientRect();
-        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, top: rect.top, bottom: rect.bottom };
-    };
     const getContextMenuInitialStyle = () => ({ left: 0, top: 0 });
-    const positionFloatingContextMenu = (el: HTMLDivElement | null) => {
-        if (!el || !contextMenuAnchor) return;
-        const anchor = contextMenuAnchor;
-        const shell = wrapperRef.current?.getBoundingClientRect();
-        const visual = window.visualViewport;
-        const vp = { left: visual?.offsetLeft ?? 0, top: visual?.offsetTop ?? 0,
-            right: (visual?.offsetLeft ?? 0) + (visual?.width ?? window.innerWidth),
-            bottom: (visual?.offsetTop ?? 0) + (visual?.height ?? window.innerHeight) };
-        const margin = 8, gap = 12;
-        const bounds = { left: Math.max(vp.left, shell?.left ?? vp.left) + margin,
-            top: Math.max(vp.top, shell?.top ?? vp.top) + margin,
-            right: Math.min(vp.right, shell?.right ?? vp.right) - margin,
-            bottom: Math.min(vp.bottom, shell?.bottom ?? vp.bottom) - margin };
-        let containing: HTMLElement | null = el.parentElement;
-        while (containing) {
-            const style = window.getComputedStyle(containing);
-            if (style.transform !== "none" || style.perspective !== "none" ||
-                style.filter !== "none" || style.contain.includes("paint")) break;
-            containing = containing.parentElement;
-        }
-        const origin = containing?.getBoundingClientRect();
-        const sx = origin && containing?.offsetWidth ? origin.width / containing.offsetWidth || 1 : 1;
-        const sy = origin && containing?.offsetHeight ? origin.height / containing.offsetHeight || 1 : 1;
-        el.style.maxWidth = String(Math.max(60, bounds.right - bounds.left) / sx) + "px";
-        el.style.whiteSpace = "normal";
-        el.querySelectorAll<HTMLElement>(":scope > .flex").forEach(row => {
-            row.style.flexWrap = "wrap";
-            row.style.maxWidth = "100%";
-        });
-        const width = el.offsetWidth * sx, height = el.offsetHeight * sy;
-        const left = Math.max(bounds.left, Math.min(anchor.x - width / 2, bounds.right - width));
-        const below = anchor.top - height - gap < bounds.top && anchor.bottom + height + gap <= bounds.bottom;
-        const top = Math.max(bounds.top, Math.min(below ? anchor.bottom + gap : anchor.top - height - gap, bounds.bottom - height));
-        el.style.left = String((left - (origin?.left ?? 0)) / sx) + "px";
-        el.style.top = String((top - (origin?.top ?? 0)) / sy) + "px";
-        el.style.right = "auto";
-        el.style.bottom = "auto";
-        const triangle = el.querySelector<HTMLElement>("[data-menu-triangle]");
-        if (triangle) {
-            triangle.style.left = String(Math.max(14, Math.min((anchor.x - left) / sx, el.offsetWidth - 14))) + "px";
-            triangle.style.right = "auto";
-            triangle.style.transform = "translateX(-50%)";
-            triangle.style.top = below ? "-6px" : "auto";
-            triangle.style.bottom = below ? "auto" : "-6px";
-            triangle.style.borderTop = below ? "none" : "6px solid var(--ctx-menu-bg, #2c2c2c)";
-            triangle.style.borderBottom = below ? "6px solid var(--ctx-menu-bg, #2c2c2c)" : "none";
-        }
-    };
+    const positionFloatingContextMenu = (el: HTMLDivElement | null) => placeChatContextMenu(el, contextMenuAnchor, wrapperRef.current);
 
     // --- Music action queue: send music operations as system messages ---
     useEffect(() => {
@@ -1771,10 +1733,9 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     const groupCharacterNames = useMemo(() => groupCharacters.map(item => item.name).filter(Boolean).join("、"), [groupCharacters]);
 
     const resolveGroupQuoteMetadata = useCallback((quotePreview?: string): Partial<NonNullable<ChatMessage["mediaData"]>> => {
-        if (!session.isGroup) return {};
         const rawPreview = String(quotePreview || "").trim();
         if (!rawPreview) return {};
-        const normalize = (value: string) => value.replace(/\s+/g, " ").trim();
+        const normalize = (value: string) => value.replace(/^\[语音(?:条)?[：:]\s*([^\]]*)\]$/, "$1").replace(/^\[语音\]\s*/, "").replace(/\s+/g, " ").trim();
         const variants = (value: string): string[] => {
             const raw = normalize(value);
             if (!raw) return [];
@@ -1787,8 +1748,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         let fuzzy: ChatMessage | undefined;
         for (let index = history.length - 1; index >= 0; index -= 1) {
             const candidate = history[index];
-            if (candidate.role === "system" || candidate.role === "tool") continue;
-            const candidateVariants = variants(candidate.content || candidate.mediaData?.label || "");
+            if (candidate.role === "system" || candidate.role === "tool" || !canQuoteChatMessage(candidate)) continue;
+            const candidateVariants = variants(candidate.mediaType === "audio" ? chatQuotePreview(candidate) : candidate.content || candidate.mediaData?.label || "");
             if (candidateVariants.length === 0) continue;
             const exact = previewVariants.some(preview => candidateVariants.includes(preview));
             if (exact) {
@@ -1801,8 +1762,11 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             }
         }
         if (!fuzzy) return {};
+        const voicePreview = fuzzy.mediaType === "audio" ? {quotePreview: chatQuotePreview(fuzzy)} : {};
+        if (!session.isGroup) return fuzzy.mediaType === "audio" ? {quoteMessageId:fuzzy.id,quoteRole:fuzzy.role,...voicePreview} : {};
         if (fuzzy.role === "user") {
             return {
+                ...voicePreview,
                 quoteMessageId: fuzzy.id,
                 quoteRole: "user",
                 quoteSenderName: groupMemberName(session, GROUP_SELF_KEY, null, userIdentity?.name || "我"),
@@ -1811,6 +1775,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         const senderId = fuzzy.senderCharacterId || "";
         const senderChar = senderId ? groupCharMap.get(senderId) : undefined;
         return {
+            ...voicePreview,
             quoteMessageId: fuzzy.id,
             quoteRole: fuzzy.role,
             ...(senderId ? { quoteSenderCharacterId: senderId } : {}),
@@ -2630,6 +2595,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         let isFirst = true;
         for (const r of results) {
             throwIfGenerationStopped(guard);
+            if(r.characterId===FACE_SCENE_ID){if(session.faceToFaceEnabled&&session.faceToFaceActions){const msg=pushChatMessage({sessionId:session.id,role:"assistant",content:r.responseText,faceToFaceMode:true,faceToFaceKind:"action",responseBatchId:createResponseBatchId(),responseRoundId,editableResponseText,rawResponseText:r.responseText});msgsSetter(prev=>[...prev,msg]);}continue;}
             // 被踢出或禁言中的角色本轮不再发声
             if (!(session.participantIds || []).includes(r.characterId)) continue;
             if (isGroupMuted(session, r.characterId)) continue;
@@ -2757,6 +2723,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     content: part.content,
                     mediaType: part.mediaType,
                     mediaData: partMediaData,
+                    faceToFaceMode:session.faceToFaceEnabled?true:undefined,
+                    faceToFaceKind:session.faceToFaceEnabled?"speech":undefined,
                     responseBatchId,
                     rawResponseText: r.responseText,
                     responseRoundId,
@@ -2872,7 +2840,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setChatToast(null);
     };
 
-    const showChatToast = (text: string, duration = 2000) => {
+    const showChatToast = (text: string, duration = /失败|错误|超时|异常/.test(text) ? 5000 : /生成完成|刷新完成/.test(text) ? 3000 : 2200) => {
         clearTimeout(chatToastTimer.current);
         setChatToast(text);
         if (duration > 0) {
@@ -3031,7 +2999,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             ? getLatestStateValues(session.id)
             : getLatestCharacterStateValues(session.contactId);
 
-        const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue, characterRemarkForUser } = parseAIResponse(aiResponseText, previousState);
+        const faceMode=!session.isGroup&&session.faceToFaceEnabled===true;
+        const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue, characterRemarkForUser } = parseAIResponse(aiResponseText, previousState,faceMode?{actions:!!session.faceToFaceActions}:undefined);
         if (!session.isGroup && characterRemarkForUser) {
             const normalizedRemark = characterRemarkForUser.replace(/[\r\n]/g, " ").trim().slice(0, 20);
             if (normalizedRemark) {
@@ -3163,8 +3132,10 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 sessionId: session.id,
                 role: "assistant",
                 content: part.content,
+                faceToFaceMode:faceMode?true:undefined,
+                faceToFaceKind:faceMode?(part.faceToFaceAction?"action":"speech"):undefined,
                 mediaType,
-                mediaData: part.mediaData,
+                mediaData: part.mediaType === "quote" ? {...part.mediaData,...resolveGroupQuoteMetadata(part.mediaData?.quotePreview)} : part.mediaData,
                 responseBatchId,
                 rawResponseText,
                 statusPanel: idx === metaIdx && statusPanel ? statusPanel : undefined,
@@ -3944,7 +3915,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 const results = await generateGroupChatCompletion(session, latestMessages, {
                     onReasoning: (t) => { pendingGroupReasoning = t; },
                     onStreamDelta: (delta) => {
-                        if (!isCurrentGeneration()) return;
+                        if (!isCurrentGeneration()||session.faceToFaceEnabled) return;
                         streamAccumRef.current += delta;
                         // 群聊全文解析较重：合并到 rAF 下一帧执行，避免一帧多段增量重复解析
                         if (streamParseFrameRef.current) return;
@@ -3973,6 +3944,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                         streamAccumRef.current = "";
                         setStreamPreview(null);
                         if (!text.trim() || !senderInfo) return;
+                        if(senderInfo.characterId===FACE_SCENE_ID){if(session.faceToFaceEnabled&&session.faceToFaceActions){const msg=pushChatMessage({sessionId:session.id,role:"assistant",content:text,faceToFaceMode:true,faceToFaceKind:"action",responseBatchId:options?.responseBatchId||createResponseBatchId(),responseRoundId:senderInfo.responseRoundId,editableResponseText:senderInfo.editableResponseText,rawResponseText:text});setMessages(prev=>[...prev,msg]);}return;}
                         const cleanedEditableText = cleanEditableAssistantText(text);
                         if (!cleanedEditableText) return;
                         const roundReasoning = pendingGroupReasoning;
@@ -3996,8 +3968,10 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                 sessionId: session.id,
                                 role: "assistant",
                                 content: part.content,
+                                faceToFaceMode:session.faceToFaceEnabled?true:undefined,
+                                faceToFaceKind:session.faceToFaceEnabled?"speech":undefined,
                                 mediaType: part.mediaType,
-                                mediaData: part.mediaData,
+                                mediaData: part.mediaType === "quote" ? {...part.mediaData,...resolveGroupQuoteMetadata(part.mediaData?.quotePreview)} : part.mediaData,
                                 responseBatchId,
                                 rawResponseText,
                                 responseRoundId,
@@ -4335,10 +4309,10 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         cancelFollowUp(session.id);
 
         // If quoting a message, send as quote type
-        const isQuoting = !!quotingMessage;
-        const quoteData = quotingMessage ? {
+        const isQuoting = !!quotingMessage && canQuoteChatMessage(quotingMessage);
+        const quoteData = isQuoting && quotingMessage ? {
             quoteMessageId: quotingMessage.id,
-            quotePreview: splitBilingualText(quotingMessage.content)?.original || quotingMessage.content,
+            quotePreview: chatQuotePreview(quotingMessage),
             quoteRole: quotingMessage.role,
             ...(session.isGroup && quotingMessage.role === "assistant" && quotingMessage.senderCharacterId
                 ? { quoteSenderCharacterId: quotingMessage.senderCharacterId }
@@ -4354,15 +4328,20 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         const commitSendText = (currentText: string) => {
             // 掷骰子：整条消息就是骰子图标时，发骰子气泡（内容仅图标），
             // 点数由系统旁白公布——避免结果挂在 user 消息上被角色模仿格式
-            const diceOnly = !isQuoting && isDiceOnlyMessage(currentText);
+            const faceMode=!session.isSpectator&&session.faceToFaceEnabled===true;
+            const faceAction=faceMode?parseUserFaceAction(currentText):null;
+            const quoteThisMessage = isQuoting && !faceAction;
+            const diceOnly = !faceAction && !quoteThisMessage && isDiceOnlyMessage(currentText);
             const diceFace = diceOnly ? rollChatDiceFace() : 0;
 
             const newMsg = pushChatMessage({
                 sessionId: session.id,
                 role: "user",
-                content: currentText,
-                mediaType: diceOnly ? "dice" : isQuoting ? "quote" : undefined,
-                mediaData: diceOnly ? { diceFace } : isQuoting ? quoteData : undefined,
+                content: faceAction?`【现场动作】${faceAction}【/现场动作】`:currentText,
+                faceToFaceMode:faceMode?true:undefined,
+                faceToFaceKind:faceMode?(faceAction?"action":"speech"):undefined,
+                mediaType: diceOnly ? "dice" : quoteThisMessage ? "quote" : undefined,
+                mediaData: diceOnly ? { diceFace } : quoteThisMessage ? quoteData : undefined,
             });
 
             noteReverseUserMessage(newMsg);
@@ -4826,13 +4805,17 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         }
         const isEditingSystemInstruction = originalMessage ? isSystemInstructionMessage(originalMessage) : false;
         const placement = originalMessage?.role === "user" ? 1 : 2;
-        const nextContent = isEditingSystemInstruction
+        const editedContent = isEditingSystemInstruction
             ? editingContent.trim()
             : applyEditTextRegex(editingContent.trim(), placement, false);
+        const nextContent = originalMessage?.faceToFaceKind === "action"
+            ? `【现场动作】${parseUserFaceAction(editedContent) ?? faceActionText(editedContent)}【/现场动作】`
+            : editedContent;
         if (originalMessage?.mediaType === "audio") {
             // 语音条的显示文字和 AI 上下文都读 mediaData.label，改 content 不生效；
             // synthesizedFromText 保留旧值，AI 语音会因文字不一致自动重新合成
-            const nextMediaData = { ...originalMessage.mediaData, label: nextContent };
+            const latest = loadChatMessages(session.id).find(m => m.id === editingMessageId) || originalMessage;
+            const nextMediaData = { ...latest.mediaData, label: nextContent, voiceTextEdited: true };
             updateMessageMediaData(editingMessageId, nextMediaData);
             setMessages(prev => prev.map(m => m.id === editingMessageId ? { ...m, mediaData: nextMediaData } : m));
         } else {
@@ -4957,11 +4940,12 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             groupCharacters.forEach((groupCharacter) => {
                 nameToId.set(groupCharacter.name, groupCharacter.id);
             });
-            if (!hasKnownGroupSenderPrefix(editedResponseContent)) {
+            const historicalFace=roundMessages.some(m=>m.faceToFaceMode);
+            if (!hasKnownGroupSenderPrefix(editedResponseContent)&&!(historicalFace&&editedResponseContent.includes("【现场动作】"))) {
                 showChatToast("群聊编辑内容需要保留 [角色名]: 前缀");
                 return;
             }
-            const segments = parseGroupChatResponse(editedResponseContent, nameToId);
+            const segments = parseGroupChatResponse(editedResponseContent, nameToId,historicalFace?{actions:true}:undefined);
             if (segments.length === 0) {
                 showChatToast("没有识别到可编辑的群聊成员前缀");
                 return;
@@ -4969,6 +4953,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
             const replacementMessages: Array<{
                 content: string;
+                faceToFaceMode?: true;
+                faceToFaceKind?: ChatMessage["faceToFaceKind"];
                 mediaType?: ChatMessage["mediaType"];
                 mediaData?: ChatMessage["mediaData"];
                 rawResponseText?: string;
@@ -4992,6 +4978,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             };
             for (const segment of segments) {
                 const responseBatchId = createResponseBatchId();
+                if(segment.characterId===FACE_SCENE_ID){replacementMessages.push({content:segment.responseText,faceToFaceMode:true,faceToFaceKind:"action",rawResponseText:segment.responseText,responseBatchId});continue;}
                 const groupText = applyGroupSelfNicknameTag(session, segment.characterId, segment.responseText);
                 const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(groupText, getCurrentStateForCharacter(segment.characterId));
                 const parts = stripInvalidStickerParts(rawParts, segment.characterId);
@@ -5006,8 +4993,10 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     const attachHere = !attachedState && canCarryFoldedPanel(part);
                     replacementMessages.push({
                         content: part.content,
+                        faceToFaceMode:historicalFace?true:undefined,
+                        faceToFaceKind:historicalFace?"speech":undefined,
                         mediaType: part.mediaType,
-                        mediaData: part.mediaData,
+                        mediaData: part.mediaType === "quote" ? {...part.mediaData,...resolveGroupQuoteMetadata(part.mediaData?.quotePreview)} : part.mediaData,
                         rawResponseText: segment.responseText,
                         responseBatchId,
                         statusPanel: attachHere && statusPanel ? statusPanel : undefined,
@@ -5095,7 +5084,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         const editedVisibleContent = session.isGroup && batchMessages[0]?.senderCharacterId
             ? applyGroupSelfNicknameTag(session, batchMessages[0].senderCharacterId, editedResponseContent)
             : editedResponseContent;
-        const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(editedVisibleContent, previousState);
+        const { parts: rawParts, stateValues, freshStateValues, statusPanel, innerMonologue } = parseAIResponse(editedVisibleContent, previousState,batchMessages.some(m=>m.faceToFaceMode)?{actions:true}:undefined);
         const parts = stripInvalidStickerParts(rawParts);
         const normalizedParts = normalizeEditedAssistantParts(parts).filter(part => !session.isGroup || part.mediaType !== "gift");
         if (normalizedParts.length === 0 && (statusPanel || innerMonologue)) {
@@ -5288,8 +5277,10 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                         {m.role === "assistant" && (m.rawResponseText || m.editableResponseText) ? "编辑回复" : "编辑"}
                     </button>
                     {m.mediaType === "audio" && <button className="ctx-menu-btn" onClick={()=>{const text=originalCallSpeech(m.mediaData?.label || m.content);setFavoriteVoice({kind:"message",sourceKey:`${session.id}:${storedMessageId}`,text,characterId:m.senderCharacterId || session.contactId,role:m.role === "user"?"user":"assistant",getAudio:()=>existingVoiceBlob(m.mediaData?.synthesizedFromText && m.mediaData.synthesizedFromText!==text ? undefined : m.mediaUrl)});setActiveMessageId(null);}}>收藏语音</button>}
+                    {m.role === "assistant" && m.mediaType === "audio" && <button className="ctx-menu-btn" onClick={async()=>{setActiveMessageId(null);const stored=loadChatMessages(session.id).find(row=>row.id===storedMessageId);if(!stored)return;showChatToast("正在重新合成…");try{await regenerateChatVoice(stored,stored.senderCharacterId||session.contactId);const latest=loadChatMessages(session.id).find(row=>row.id===storedMessageId);if(latest){setMessages(prev=>prev.map(row=>row.id===storedMessageId?latest:row));showChatToast(latest.mediaData?.label===stored.mediaData?.label?"重新合成成功":"文字已修改，请按需重新合成");}}catch(error){showChatToast(`重新合成失败：${error instanceof Error?error.message:"请重试"}`);}}}>重新合成</button>}
+                    {m.role === "assistant" && m.mediaType === "audio" && <button className="ctx-menu-btn" onClick={()=>{const stored=loadChatMessages(session.id).find(row=>row.id===storedMessageId);if(stored)handleEditMessageStart(stored);}}>编辑文字</button>}
                     {m.mediaType === "audio" && m.mediaData?.label && (
-                        <button onClick={() => { setVoiceTextIds(prev => { const next = new Set(prev); if (next.has(m.id)) next.delete(m.id); else next.add(m.id); return next; }); setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
+                        <button onClick={() => { const stored = loadChatMessages(session.id).find(row => row.id === storedMessageId); if (stored?.mediaType === "audio") { const mediaData = { ...stored.mediaData, voiceTextExpanded: !stored.mediaData?.voiceTextExpanded }; updateMessageMediaData(storedMessageId, mediaData); setMessages(prev => prev.map(row => row.id === storedMessageId ? { ...row, mediaData } : row)); } setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
                     )}
                     {m.role === "user" && (
                         <button onClick={() => handleRetractMessage(storedMessageId)} className="ctx-menu-btn">撤回消息</button>
@@ -5299,7 +5290,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     )}
                 </div>
                 <div className="flex">
-                    <button onClick={() => { setQuotingMessage(m); setActiveMessageId(null); }} className="ctx-menu-btn">引用</button>
+                    {canQuoteChatMessage(m) && <button onClick={() => { setQuotingMessage(m); setActiveMessageId(null); }} className="ctx-menu-btn">引用</button>}
                     {options?.allowMultiSelect !== false && (
                         <button onClick={() => startMultiSelectFromMessage(m)} className="ctx-menu-btn">多选</button>
                     )}
@@ -5489,6 +5480,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 projected.push(...batch);
                 continue;
             }
+            if(batch.some(m=>m.faceToFaceMode)){projected.push(...batch);continue;}
             const parsed = parseAIResponse(displayRaw, []);
             const parts = normalizeDisplayParts(parsed.parts);
             // 面板投影到第一条能显示它的消息上（拍一拍/通话留痕是系统小字，没有面板入口）
@@ -5518,8 +5510,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 // 直接用重解析结果整体替换会把它们丢掉，导致气泡永远判定"待重合成"而点不响。
                 // 双方都是语音条时按存储值打底、重解析字段覆盖。
                 const mediaData = part.mediaType === "audio" && base.mediaType === "audio" && base.mediaData
-                    ? { ...base.mediaData, ...part.mediaData }
-                    : part.mediaData;
+                    ? { ...base.mediaData, ...part.mediaData, ...(base.mediaData.voiceTextEdited ? { label: base.mediaData.label } : {}) }
+                    : part.mediaType === "quote" && base.mediaType === "quote" ? {...part.mediaData,...base.mediaData} : part.mediaData;
                 projected.push({
                     ...base,
                     id,
@@ -6203,8 +6195,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                     </div>
                                                 </div>
                                             ) : (
-                                                <div key={gMsg.id} className={`flex ${gMsg.role === "user" ? "justify-end" : "justify-start"}`}>
-                                                    <div className="flex flex-col min-w-0 max-w-[75%]">
+                                                <div key={gMsg.id} className={`chat-folded-call-row chat-msg-wrapper flex ${gMsg.role === "user" ? "justify-end" : "justify-start"}`} data-role={gMsg.role} data-consecutive="">
+                                                    <div className="chat-folded-call-content flex flex-col min-w-0 max-w-[75%]">
                                                         {session.isGroup && gMsg.role !== "user" && (
                                                             <span className="chat-group-sender-name">{groupMemberName(session, gMsg.senderCharacterId || "", gMsg.senderCharacterId ? groupCharMap.get(gMsg.senderCharacterId) : null, gMsg.senderName || "群成员")}{renderGroupRoleBadge(gMsg.senderCharacterId)}</span>
                                                         )}
@@ -6221,14 +6213,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                                                 }
                                                             }}
                                                             onContextMenu={(e) => { e.preventDefault(); openMessageContextMenu(gMsg.id, bubbleContextAnchor(e.currentTarget as HTMLElement)); }}
-                                                            className={`chat-bubble-role-${gMsg.role} py-2 px-3 rounded-md break-words relative cursor-pointer`}
+                                                            className={vcGroup.callType === "video" && (gMsg.mediaData?.callLineKind === "action" || /^【动作】/.test(gMsg.content)) ? "chat-folded-call-action relative cursor-pointer" : `chat-bubble-role-${gMsg.role} py-2 px-3 rounded-md break-words relative cursor-pointer`}
+                                                            data-ui={vcGroup.callType === "video" && (gMsg.mediaData?.callLineKind === "action" || /^【动作】/.test(gMsg.content)) ? undefined : gMsg.role === "user" ? "bubble-user" : "bubble-bot"}
                                                             {...(activeMessageId === gMsg.id ? { "data-active": "" } : {})}
                                                         >
-                                                            <BilingualTextBlock
-                                                                text={gMsg.displayProjected ? gMsg.content : renderDisplayText(gMsg.content, gMsg.role === "user" ? 1 : 2, false)}
-                                                                mode="markdown"
-                                                                defaultExpanded={session.collapseBilingualTranslation !== false ? false : true}
-                                                            />
+                                                            {vcGroup.callType === "video" && (gMsg.mediaData?.callLineKind === "action" || /^【动作】/.test(gMsg.content))
+                                                                ? displayCallAction((gMsg.displayProjected ? gMsg.content : renderDisplayText(gMsg.content, gMsg.role === "user" ? 1 : 2, false)).replace(/^【动作】\s*/, ""))
+                                                                : <BilingualTextBlock text={gMsg.displayProjected ? gMsg.content : renderDisplayText(gMsg.content, gMsg.role === "user" ? 1 : 2, false)} mode="markdown" defaultExpanded={session.collapseBilingualTranslation === false}/>}
                                                             {activeMessageId === gMsg.id && renderBubbleContextMenu(gMsg, { allowMultiSelect: false })}
                                                         </div>
                                                     </div>
@@ -6296,6 +6287,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     const selectableStoredId = getSelectableStoredMessageId(msg);
                     const isMultiSelectable = isMultiSelectMode && !!selectableStoredId && !hiddenEmpty;
                     const isMultiSelected = !!selectableStoredId && selectedMessageIds.has(selectableStoredId);
+                    if(msg.faceToFaceKind==="action"&&!msg.isRetracted){return <div key={msg.id} data-chat-message-batch="">{showDay&&<KktDateDivider dateTime={msg.createdAt}/>}<div id={`message-${msg.id}`} className="chat-face-to-face-action" style={{color:session.faceToFaceActionColor||undefined,fontSize:`${Math.max(70,Math.min(150,session.faceToFaceActionSize??100))}%`}} onClick={()=>{if(isMultiSelectMode&&selectableStoredId)toggleMultiSelectedMessage(selectableStoredId);}} data-selected={isMultiSelected||undefined} onPointerDown={e=>handleMessagePointerDown(e,msg.id)} onPointerUp={handleMessagePointerUp} onPointerCancel={handleMessagePointerCancel} onPointerLeave={handleMessagePointerCancel} onContextMenu={e=>{e.preventDefault();openMessageContextMenu(msg.id,bubbleContextAnchor(e.currentTarget));}}>{faceActionText(msg.content)}</div></div>;}
                     const blacklistEvent = msg.mediaData?.blacklistEvent;
                     const isBlacklistEventExpanded = Boolean(blacklistEvent && expandedBlacklistEventIds.has(msg.id));
                     const multiSelectWrapperProps = isMultiSelectable ? {
@@ -6568,7 +6560,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                         </div>
                                         {msg.role === "assistant" && !inlineKktMeta && batchMeta}
                                         </div>
-                                        {renderMsg.mediaType === "audio" && voiceTextIds.has(msg.id) && renderMsg.mediaData?.label && (
+                                        {renderMsg.mediaType === "audio" && renderMsg.mediaData?.voiceTextExpanded === true && renderMsg.mediaData?.label && (
                                     <div className="voice-msg-text-bubble">
                                         <BilingualTextBlock
                                             text={msg.displayProjected ? (renderMsg.mediaData?.label || "") : renderDisplayText(renderMsg.mediaData?.label || "", msg.role === "user" ? 1 : 2, false)}
@@ -6623,12 +6615,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                 <div className="chat-msg-rejected-note">消息已发出，但被对方拒收了</div>
                             )}
 
+                            {!offlineMode && hasFoldedPanel && expandedMonologueId === msg.id && wrapperRef.current && createPortal(
+                                <ChatStateDialog container={wrapperRef.current} onClose={()=>setExpandedThinkingId(null)}>
                             {/* 状态栏：一律裸渲染，不套便利贴外框（自定义模式下交给用户的渲染代码，
                                 否则 [状态栏] 原文直接走 markdown/内联 HTML，让 AI 直出的卡片自己当外框）。
                                 状态值跟内心独白走（留在便利贴里）；这轮没有内心独白时便利贴不出现，
                                 数值裸放在状态栏上方。 */}
-                            {hasFoldedPanel && expandedMonologueId === msg.id
-                                && (renderMsg.statusPanel || (!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0)) && (
+                            { (renderMsg.statusPanel || (!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0)) && (
                                 <div className="chat-status-bare">
                                     {!renderMsg.innerMonologue && cardStateValues && cardStateValues.length > 0 && (
                                         <StateValuesPanel stateValues={cardStateValues} />
@@ -6643,7 +6636,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                 </div>
                             )}
                             {/* Inner monologue card (sticky note / journal style) */}
-                            {hasFoldedPanel && expandedMonologueId === msg.id && renderMsg.innerMonologue && (
+                            {renderMsg.innerMonologue && (
                                 <div className="chat-thought-card">
                                     {/* Decorative washi tape */}
                                     <div className="chat-thought-tape-left" />
@@ -6665,6 +6658,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                     </div>
                                 </div>
                             )}
+                                </ChatStateDialog>, wrapperRef.current)}
+
                         </div>
                     );
                 })}
@@ -6806,11 +6801,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 	                isGenerating={isGenerating}
 	                theaterMode={theaterMode}
 	                enterToSendEnabled={enterToSendEnabled}
-	                quotingMessage={quotingMessage}
+	                quotingMessage={quotingMessage && canQuoteChatMessage(quotingMessage) ? quotingMessage : null}
                 showEmojiPanel={showEmojiPanel}
                 showStickerPanel={showStickerPanel}
                 showPlusMenu={showPlusMenu}
                 customPlusActions={customPlusActions}
+                faceToFaceEnabled={session.faceToFaceEnabled}
+                onToggleFaceToFace={session.isSpectator?undefined:()=>{if(isGenerating)return;const sessions=loadChatSessions();const latest=sessions.find(item=>item.id===session.id)??session;const next=!latest.faceToFaceEnabled;saveChatSessions(sessions.map(item=>item.id===session.id?{...item,faceToFaceEnabled:next}:item));session.faceToFaceEnabled=next;refreshFaceMode(value=>value+1);}}
                 onClearQuote={() => setQuotingMessage(null)}
                 onToggleOfflineMode={toggleOfflineMode}
                 onClosePanels={() => { setShowEmojiPanel(false); setShowStickerPanel(false); setShowPlusMenu(false); }}
@@ -7209,7 +7206,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     >
                         <div className="flex items-center justify-between gap-3">
                             <div className="flex flex-col gap-1">
-                                <span className="menu-label">{editingSystemInstruction ? "编辑系统指令" : editingPhotoDescription ? "编辑照片描述" : "编辑消息"}</span>
+                                <span className="menu-label">{editingSystemInstruction ? "编辑系统指令" : editingPhotoDescription ? "编辑照片描述" : editingMessage?.mediaType === "audio" ? "编辑语音文字" : "编辑消息"}</span>
                                 <span className="menu-desc !mt-0">{editingSystemInstruction ? "保存后会按当前位置更新后续上下文" : "保存后会同步更新聊天记录和后续上下文"}</span>
                             </div>
                             <button
@@ -7292,18 +7289,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             )}
 
             {/* Chat toast notification (overlay, does not affect layout) */}
-            {chatToast && (
-                <div className={`chat-toast-overlay${(chatToast === "对方正在忙碌中" || chatToast === "对方正在休息，醒来后再回复") ? " chat-busy-toast-overlay" : ""}`}>
-                    <div className="wp-toast chat-toast-floating">
-                        {chatToast === "加载音乐中..." ? (
-                            <span className="ui-loading-toast-content">
-                                <span className="ui-loading-spinner" />
-                                <span>{chatToast}</span>
-                            </span>
-                        ) : chatToast}
-                    </div>
-                </div>
-            )}
+            {chatToast && (() => {
+                const toast = <div className="operation-feedback-toast chat-operation-feedback" role="status" onClick={clearChatToast}>
+                    {chatToast === "加载音乐中..." ? <span className="ui-loading-toast-content"><span className="ui-loading-spinner"/><span>{chatToast}</span></span> : chatToast}
+                </div>;
+                const host = document.getElementById("operation-feedback-host");
+                return host ? createPortal(toast,host) : toast;
+            })()}
 
             {/* 单聊语音/视频通话：内联挂载（而非提前 return），使缩小为悬浮窗时通话组件
                 不被卸载，计时/字幕等状态得以保留；组件内部依据 minimized 决定渲染
