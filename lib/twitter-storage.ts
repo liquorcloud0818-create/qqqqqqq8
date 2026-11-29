@@ -43,6 +43,8 @@ export type TwitterAction = { id: string; actorId: string; targetPostId: string;
 export type TwitterPendingReply = { id: string; commentId: string; targetPostId: string; createdAt: number; attempts: number };
 export type TwitterEngagement = { likes: number; reposts: number; views: number; comments: number };
 export type TwitterPost = {
+  refreshBatch?: number;
+  refreshScope?: string;
   media?: SocialMedia;
   id: string;
   identitySnapshot?: Record<string, boolean>;

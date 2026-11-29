@@ -88,8 +88,15 @@ const wire=messages=>JSON.stringify(provider.buildProviderRequest({apiKey:'test'
  const wvs=load('weverse-live-memory');const start=100000,end=200000;
  const live={id:'live',communityId:'w',hostCharacterIds:['a'],startedAt:start,endedAt:end,status:'ended',title:'GYM',segments:[{id:'s',characterId:'a',kind:'speech',original:'HOST_SPEECH',createdAt:120000}],comments:[]};
  check('WVS ongoing live has no memory',wvs.buildWeverseLiveMemory({...live,status:'live'},'a','W',x=>x).length===0);
- check('WVS User plus one character is personal',wvs.buildWeverseLiveMemory({...live,participantPresence:[{characterId:'a',joinedAt:start},{characterId:'user:u',joinedAt:start}]},'a','W',x=>x).every(e=>!e.shared));
- check('WVS legacy two actual hosts retains second host and shared status',wvs.buildWeverseLiveMemory({...live,hostCharacterIds:['a','b']},'b','W',x=>x).some(e=>e.shared&&e.content.includes('HOST_SPEECH')));
+ const personalLive={...live,participantPresence:[{characterId:'a',joinedAt:start},{characterId:'user:u',joinedAt:start}]};
+ const personal=wvs.buildWeverseLiveMemory(personalLive,'a','W',x=>x,true);
+ check('WVS User plus one character is personal',personal.length>0&&personal.every(e=>!e.shared));
+ const legacy={...live,hostCharacterIds:['a','b']};
+ const shared=wvs.buildWeverseLiveMemory(legacy,'b','W',x=>x,true);
+ check('WVS legacy two actual hosts retains second host and shared status',shared.some(e=>e.shared&&e.content.includes('HOST_SPEECH')));
+ check('WVS unsummarized replay stays out of character memory',wvs.buildWeverseLiveMemory(legacy,'b','W',x=>x).length===0);
+ const summarized={...legacy,memorySummaries:{[wvs.weverseLiveSummaryKey('b',true)]:{fingerprint:wvs.weverseLiveFingerprint(shared.filter(e=>e.shared)),shared:true,content:'SAVED_SUMMARY'}}};
+ check('WVS projects only the saved shared summary',wvs.buildWeverseLiveMemory(summarized,'b','W',x=>x).map(e=>e.content).join()==='SAVED_SUMMARY');
  // New app integration: actual helper + SMS engine + assembler + provider serialization.
  const memoryMock={'./memory-storage':{loadMemoryConfig:()=>config},'./memory-service':{retrieveMemoriesForPrompt:async()=>[{content:'LT_SELECTED'}],retrieveCoreMemoriesForPrompt:async()=>[{content:'CORE_SELECTED'}]},'./memory-injector':{formatLongTermMemories:e=>e.map(x=>x.content).join(''),formatCoreMemories:e=>e.map(x=>x.content).join('')},'./short-term-assembler':recent};
  const helper=load('character-memory-context',memoryMock);let sent;
@@ -146,7 +153,11 @@ const wire=messages=>JSON.stringify(provider.buildProviderRequest({apiKey:'test'
   const channels=[{id:'cha',ownerId:'a',ownerType:'character',name:'A'},{id:'chu',ownerId:'u',ownerType:'user',name:'Fan'}];
   const ytb=load('ytb-memory',{'./character-storage':{loadCharacters:()=>chars}});
   const s={channels,streams:[{id:'ytlive',channelId:'cha',title:'Solo',saved:true,status:'ended',startedAt:start,endedAt:end,lines:[{id:'hostline',kind:'speech',original:'SOLO_MONOLOGUE',at:120000}],comments:[],calls:[]}],threads:[],groups:[]};
-  check('YTB solo host monologue gets fallback memory even before summary',ytb.projectYtbMemory(s,'a').some(e=>e.content.includes('SOLO_MONOLOGUE')&&!e.shared));
+  const solo=ytb.ytbMemorySources(s,'a').find(source=>source.text.includes('SOLO_MONOLOGUE'));
+  check('YTB solo host is eligible for private replay summary',solo&&!solo.shared);
+  check('YTB saved replay without a summary stays out of memory',ytb.projectYtbMemory(s,'a').length===0);
+  const withSummary={...s,streams:s.streams.map(l=>({...l,memorySummaries:{[solo.cacheKey||solo.channelId]:{fingerprint:solo.fingerprint,content:'YTB_SAVED_SUMMARY',at:end}}}))};
+  check('YTB saved replay projects its summary',ytb.projectYtbMemory(withSummary,'a').some(e=>e.content==='YTB_SAVED_SUMMARY'));
   check('YTB unsaved live stays out of memory',ytb.projectYtbMemory({...s,streams:s.streams.map(l=>({...l,saved:false}))},'a').length===0);
   const dm={...s,streams:[],threads:[{id:'dm',peerChannelId:'cha',userChannelId:'user:u',messages:[{id:'m',senderId:'chu',name:'Fan',original:'UNANSWERED_DM',at:120000}]}]};
   check('YTB unanswered incoming DM is remembered as received',ytb.projectYtbMemory(dm,'a').some(e=>e.content.includes('UNANSWERED_DM')));

@@ -1,4 +1,6 @@
 "use client";
+
+import {contentQuantity} from "@/lib/content-quantity";
 import {TextImage} from "@/components/media/text-image";
 import { GroupShareTargets } from "@/components/chat/group-share-targets";
 
@@ -20,7 +22,7 @@ import { pushChatMessage } from "@/lib/chat-storage";
 import { generateImageFromConfiguredApi } from "@/lib/image-generation-service";
 import { isMediaStoreRef, loadMediaObjectUrl } from "@/lib/media-cache-storage";
 import { getChatImageFromIndexedDB, saveChatImageToIndexedDB } from "@/lib/chat-asset-storage";
-import { dedupeTheqooPosts, generateTheqooCommentFollowups, generateTheqooMoreComments, generateTheqooPosts } from "@/lib/theqoo-engine";
+import { dedupeTheqooPosts, generateTheqooMoreComments, generateTheqooPosts } from "@/lib/theqoo-engine";
 import { translateTheqooTexts } from "@/lib/theqoo-translation";
 import { loadTheqooState, saveTheqooState, theqooPostLanguage, type TheqooImage, type TheqooPost, type TheqooState, type TheqooTranslationMode, type TheqooForumLanguage } from "@/lib/theqoo-storage";
 import styles from "./theqoo-app.module.css";
@@ -168,6 +170,7 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
     setBusy(true);
     setGenerationKind(processPending ? "refresh" : "search");
     try {
+      let followups: Record<string, import("@/lib/theqoo-storage").TheqooComment[]> | null = null;
       const rows = await generateTheqooPosts(
         state.worldBookIds,
         searchKeyword,
@@ -175,19 +178,11 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
         state.translationEnabled,
         state.posts,
         state.forumLanguage,
+        processPending ? rows => { followups = rows; } : undefined,
       );
       if (!rows.length) throw new Error("这次没有生成帖子，请重试。");
 
-      let followups: Record<string, import("@/lib/theqoo-storage").TheqooComment[]> | null = null;
-      let followupsFailed = false;
-      if (processPending && state.posts.some(post => post.comments.some(c => c.authoredByUser && c.pendingRefresh))) {
-        try {
-          followups = await generateTheqooCommentFollowups(state.posts, state.worldBookIds, state.translationEnabled, state.forumLanguage);
-        } catch {
-          followupsFailed = true;
-        }
-      }
-      const done = followups;
+      const done = followups as Record<string, import("@/lib/theqoo-storage").TheqooComment[]> | null;
       setState(s => ({
         ...s,
         posts: [
@@ -204,7 +199,8 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
         ],
       }));
       setCategory("전체");
-      onNotice?.(processPending ? `已随机刷新 ${rows.length} 条帖子${followupsFailed ? "；旧帖的后续讨论生成失败，下次刷新还会尝试。" : "。"}` : `已按关键词生成 ${rows.length} 条帖子。`);
+      const minimum=contentQuantity("forumHot").min+contentQuantity("forumPosts").min;
+      onNotice?.(`本次新增 ${rows.length} 条帖子${rows.length < minimum ? `，低于设定的最低 ${minimum} 条` : ""}。`);
     } catch (error) {
       onNotice?.(error instanceof Error ? `操作失败：${error.message}` : "刷新失败，请重试。");
     } finally {
@@ -233,7 +229,8 @@ export function TheqooApp({ onClose, onNotice: externalNotice, visible = true, o
       const extra = await generateTheqooMoreComments(post, state.worldBookIds, state.translationEnabled, state.forumLanguage);
       setState(s => ({ ...s, posts: s.posts.map(item => item.id === post.id
         ? { ...item, comments: [...item.comments.map(c => c.pendingRefresh && post.comments.some(old => old.id === c.id && old.pendingRefresh) ? {...c, pendingRefresh: false} : c), ...extra] } : item) }));
-      onNotice(extra.length ? `已加载 ${extra.length} 条新评论` : "本次没有新的评论");
+      const min=contentQuantity("forumMore").min;
+      onNotice(`本次新增 ${extra.length} 条评论${extra.length<min?`，低于设定的最低 ${min} 条`:""}。`);
     } catch (error) {
       onNotice?.(error instanceof Error ? `操作失败：${error.message}` : "评论加载失败，请重试。");
     } finally {

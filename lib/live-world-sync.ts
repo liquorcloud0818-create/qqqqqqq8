@@ -20,17 +20,30 @@ function publicMaterial(platform:LivePlatform,id:string){
 }
 const running=new Set<string>();
 export async function syncLiveWorldEvent(platform:LivePlatform,id:string,force=false){
- const material=publicMaterial(platform,id);if(!material)return;
- const key=platform+":"+id;if(running.has(key))return;
- const event=ensureLiveWorldEvent(material.worldId,{platform,id,state:"pending"},{title:material.title,occurredAt:new Date(material.start).toISOString(),endsAt:new Date(material.end).toISOString(),people:Object.fromEntries(material.people.map(id=>[id,{access:"witnessed" as const,perspective:""}]))});
- if(!event||(!force&&event.liveSource?.state!=="pending"))return;
+ const material=publicMaterial(platform,id);
+ if(!material?.hasContent)throw Error("没有可发布的直播内容");
+ if(!material.worldId)throw Error("这场直播没有关联世界线");
+ const key=platform+":"+id;
+ if(running.has(key))throw Error("这场直播正在同步，请稍候");
+ const before=loadWorldlineState();
+ if(!before.worlds.some(w=>w.id===material.worldId)||before.dismissedLives?.includes(key))
+  throw Error("找不到这场直播关联的公开世界线");
+ const event=before.worlds.flatMap(w=>w.events).find(e=>e.liveSource?.platform===platform&&e.liveSource.id===id);
+ if(!force&&event?.liveSource?.state==="ready")return;
  running.add(key);
  try{
-  if(!material.hasContent)return;
   const detail=await summarizeLiveText(platform,"public",material.text);
-  if(!publicMaterial(platform,id))return;
+  const latest=publicMaterial(platform,id);
+  if(!latest||latest.worldId!==material.worldId||latest.text!==material.text)
+   throw Error("回放已变化，请重新同步");
+  if(!event){
+   const created=ensureLiveWorldEvent(material.worldId,{platform,id,state:"ready"},{title:material.title,occurredAt:new Date(material.start).toISOString(),endsAt:new Date(material.end).toISOString(),people:Object.fromEntries(material.people.map(id=>[id,{access:"witnessed" as const,perspective:""}]))},detail);
+   if(!created)throw Error("公开世界线已变化，请重新同步");
+   return;
+  }
   const state=loadWorldlineState(),current=state.worlds.flatMap(w=>w.events).find(e=>e.id===event.id);
-  if(!current?.liveSource||current.detail!==event.detail||current.updatedAt!==event.updatedAt)return;
+  if(!current?.liveSource||current.detail!==event.detail||current.updatedAt!==event.updatedAt)
+   throw Error("公开事件已变化，请重新同步");
   const next:WorldlineEvent={...current,detail,liveSource:{...current.liveSource,state:"ready"},updatedAt:new Date().toISOString()};
   saveWorldlineState({...state,worlds:state.worlds.map(w=>({...w,events:w.events.map(e=>e.id===next.id?next:e)}))});
  }finally{running.delete(key);}
@@ -47,7 +60,8 @@ export async function summarizeWeverseLive(id:string,onlyCharacterId?:string){
  const errors:unknown[]=[];
  for(const cid of ids){
   const entries=buildWeverseLiveMemory(live,cid,community?.name||"Weverse",names,true);
-  for(const group of splitWeverseLiveMemory(entries)){
+  const groups=splitWeverseLiveMemory(entries);
+  for(const group of groups){
    const cacheKey=weverseLiveSummaryKey(cid,group.shared),key=id+":"+cacheKey;
    const fingerprint=weverseLiveFingerprint(group.entries);
    const previous=loadWeverseState().lives.find(l=>l.id===id)?.memorySummaries;
@@ -55,7 +69,7 @@ export async function summarizeWeverseLive(id:string,onlyCharacterId?:string){
    if(cached?.shared===group.shared&&cached.fingerprint===fingerprint&&cached.content.trim()||runningWeverseSummaries.has(key))continue;
    runningWeverseSummaries.add(key);
    try{
-    const content=await summarizeLiveText("weverse","memory",group.entries.map(e=>e.content).join("\n"));
+    const content=await summarizeLiveText("weverse","memory",group.entries.map(e=>e.content).join("\n"),Math.floor(3000/groups.length));
     const latest=loadWeverseState().lives.find(l=>l.id===id&&l.status==="ended");if(!latest)return;
     const current=buildWeverseLiveMemory(latest,cid,community?.name||"Weverse",names,true).filter(e=>Boolean(e.shared)===group.shared);
     if(weverseLiveFingerprint(current)!==fingerprint)continue;

@@ -1,3 +1,4 @@
+import {contentQuantity,quantityPrompt} from "./content-quantity";
 import { liveInteractionHints } from "./live-interaction-hints";
 import {contentPrompt} from './content-prompt-settings';
 import { LIVE_CHINESE_PROXY_RULE } from "./live-chinese-proxy";
@@ -6,7 +7,7 @@ import { loadSchedulePrompts } from "./schedule-prompt-settings";
 import { publicCalendarContext } from "./calendar-public-context";
 import { schedulePublicContentSuffix } from "./schedule-public-content";
 import { weverseLiveAvailability } from "./weverse-live-availability";
-import { worldlineContextForApp } from "./worldline-storage";
+import { publicLiveContext, worldlineContextForApp } from "./worldline-storage";
 import { isPublicCalendarItem } from "./calendar-master";
 import { photoStoryReplyContext } from "./photo-story-data";
 import { translateContentTexts } from "./content-translation";
@@ -38,6 +39,9 @@ import { loadWeverseState, type WeverseComment, type WeverseCommunity, type Weve
 export type WeverseMediaIntent = "selfie" | "portrait" | "group" | "food" | "scenery" | "object" | "pet" | "official" | "other";
 
 export type GeneratedWeverseArtistPost = {
+  fanBatch?: { posts: GeneratedWeverseFanPost[]; comments: GeneratedWeverseFanComment[] };
+  followups?: Array<{postId:string;comments:GeneratedWeverseFanComment[]}>;
+  artistReply?: {commentIndex:number;original:string;translated:string};
   postType: "text" | "voice";
   original: string;
   translated: string;
@@ -188,7 +192,11 @@ async function resolveCharacterGeneration(characterId: string, community: Wevers
   return { character, apiConfig, preset, regexes, messages, userName };
 }
 
-export async function generateWeverseArtistPost(characterId: string, community: WeverseCommunity, options?: { now?: Date; historical?: boolean }): Promise<GeneratedWeverseArtistPost> {
+type WeverseArtistOptions = { now?: Date; historical?: boolean; communityActivity?: WeverseSettings['fanActivity']; recentPosts?: WeversePost[] };
+async function prepareArtistPost(characterId: string, community: WeverseCommunity, options?: WeverseArtistOptions) {
+  const activity = options?.communityActivity;
+  const counts = activity ? activityCounts(activity) : undefined;
+  const recent = options?.recentPosts ?? [];
   const resolved = await resolveCharacterGeneration(characterId, community, options);
   const prompt: LLMMessage[] = [
     ...resolved.messages,
@@ -202,10 +210,19 @@ export async function generateWeverseArtistPost(characterId: string, community: 
         "mediaIntent 只表达内容意图，不决定相册还是生图；图片来源由宿主 Media Resolver 决定。",
         "必须使用角色本人最自然的语言作为 original；若 original 不是简体中文，同时给出忠实自然的简体中文 translated；若 original 本身就是简体中文，两者相同。",
         "只输出 JSON，不要 Markdown。格式：{\"postType\":\"text或voice\",\"mediaReason\":\"真实视觉分享动机，无图留空\",\"original\":\"...\",\"translated\":\"...\",\"photoDescription\":\"...或空\",\"mediaIntent\":\"selfie等或空\"}",
+        ...(counts ? [
+          `同一次响应还要输出粉丝帖 posts（${counts.postRange} 篇）、针对新艺人帖的粉丝评论 comments（${counts.commentRange} 条）。元素均为 {displayName,original,translated}。粉丝仅知道公开信息，不得引用角色私密资料。双语一起返回。艺人有意愿时可用 artistReply:{commentIndex,original,translated} 回应本轮 comments 中一条已可见评论（index 从 0 开始），也可省略。`,
+          recent.length ? '可选给近期仍活跃的旧帖续评，每帖最多两条。返回 followups:[{postId,comments:[{displayName,original,translated}]}]，只允许下列帖子ID：' + JSON.stringify(recent.map(post=>({id:post.id,body:post.originalBody||post.body,comments:post.comments.slice(-4).map(c=>c.originalBody||c.body)}))) : '',
+        ] : []),
       ].join("\n"),
     },
     { role: "user", content: "现在发一条新的 Weverse Artist Post。" },
   ];
+  return {resolved,prompt,counts,recent};
+}
+
+export async function generateWeverseArtistPost(characterId: string, community: WeverseCommunity, options?: WeverseArtistOptions): Promise<GeneratedWeverseArtistPost> {
+  const {resolved,prompt,counts,recent}=await prepareArtistPost(characterId,community,options);
   const raw = await sendLLMRequest(
     resolved.apiConfig,
     resolved.preset,
@@ -214,7 +231,10 @@ export async function generateWeverseArtistPost(characterId: string, community: 
     { characterName: `Weverse:${resolved.character.name}`, userName: resolved.userName },
     { appId: "weverse", translationCharacterId: characterId, appTags: ["weverse", "post"], skipOutputRegex: true, skipWorldline: options?.historical === true },
   );
-  const parsed = extractJsonObject(raw);
+  return parseArtistPost(extractJsonObject(raw),characterId,counts,recent,options);
+}
+
+function parseArtistPost(parsed:ReturnType<typeof extractJsonObject>, characterId:string, counts:ReturnType<typeof activityCounts>|undefined, recent:WeversePost[], options?:WeverseArtistOptions): GeneratedWeverseArtistPost {
   const original = String(parsed?.original ?? "").trim();
   const translated = String(parsed?.translated ?? original).trim() || original;
   let photoDescription = String(parsed?.photoDescription ?? "").trim();
@@ -223,13 +243,66 @@ export async function generateWeverseArtistPost(characterId: string, community: 
   const mediaIntent = parseMediaIntent(parsed?.mediaIntent);
   const postType: "text" | "voice" = parsed?.postType === "voice" ? "voice" : "text";
   if (!original && !translated) throw new ChatEngineError("这次没有生成有效 Weverse 内容，请重试。");
+  const response = parsed?.artistReply as Record<string, unknown> | undefined;
+  const artistReply = response && typeof response === 'object' && Number.isInteger(response.commentIndex) &&
+    typeof response.original === 'string' && response.original.trim()
+    ? {commentIndex:Number(response.commentIndex),original:response.original.trim(),translated:String(response.translated||response.original).trim()}
+    : undefined;
+  const allowed = new Set(recent.map(post => post.id));
+  const followups = (Array.isArray(parsed?.followups) ? parsed.followups : []).flatMap(item => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as Record<string, unknown>;
+    const postId = typeof row.postId === "string" ? row.postId : "";
+    return allowed.delete(postId) ? [{postId,comments:normalizeBilingualItems(row.comments).slice(0,2).map(({displayName,original,translated})=>({displayName,original,translated}))}] : [];
+  });
   return {
+    fanBatch: counts ? { posts: normalizeBilingualItems(parsed?.posts).slice(0,counts.maxPosts), comments: normalizeBilingualItems(parsed?.comments).slice(0,counts.maxComments) } : undefined,
+    followups,
+    artistReply,
     postType,
     original: original || translated,
     translated: translated || original,
     photoDescription: postType === "voice" ? undefined : photoDescription || undefined,
     mediaIntent: postType === "voice" ? undefined : photoDescription ? mediaIntent || "other" : undefined,
   };
+}
+
+export async function generateWeverseCommunities(entries: Array<{characterId:string;community:WeverseCommunity;options:WeverseArtistOptions}>) {
+  const groups = new Map<string, Array<{entry:typeof entries[number];prepared:Awaited<ReturnType<typeof prepareArtistPost>>}>>();
+  const failures:string[]=[];
+  for(const entry of entries){
+    try{
+      const prepared=await prepareArtistPost(entry.characterId,entry.community,entry.options);
+      const {apiConfig,preset,regexes}=prepared.resolved;
+      const key=JSON.stringify([apiConfig.id,preset?.id,regexes]);
+      const group=groups.get(key)||[];
+      group.push({entry,prepared});
+      groups.set(key,group);
+    }catch{failures.push(entry.community.name);}
+  }
+  const results=new Map<string,GeneratedWeverseArtistPost>();
+  for(const group of groups.values()){
+    const first=group[0].prepared.resolved;
+    try{
+      const raw=await sendLLMRequest(first.apiConfig,first.preset,[
+        {role:"system",content:"一次生成多个 Weverse 社区的更新。每个 communityId 是独立社区，每组配置和上下文只用于对应社区；不得交叉引用人设、记忆、帖子、评论、ID 或未公开信息。按各自要求返回 JSON {communities:[{communityId,result:{原有该社区生成格式的所有字段}}]}。只输出 JSON，原样保留 communityId。"},
+        {role:"user",content:JSON.stringify(group.map(({entry,prepared})=>({communityId:entry.community.id,messages:prepared.prompt})))},
+      ],first.regexes,undefined,{appId:"weverse",appTags:["weverse","community_batch"],skipOutputRegex:true,skipWorldline:true});
+      const parsed=extractJsonObject(raw);
+      const rows=Array.isArray(parsed?.communities)?parsed.communities:[];
+      const permitted=new Map(group.map(item=>[item.entry.community.id,item]));
+      for(const row of rows){
+        if(!row||typeof row.communityId!=="string"||!row.result||typeof row.result!=="object")continue;
+        const match=permitted.get(row.communityId);
+        if(!match||results.has(row.communityId))continue;
+        try{
+          results.set(row.communityId,parseArtistPost(row.result,match.entry.characterId,match.prepared.counts,match.prepared.recent,match.entry.options));
+        }catch{ /* Keep the valid communities from this response. */ }
+      }
+      for(const {entry} of group)if(!results.has(entry.community.id))failures.push(entry.community.name);
+    }catch{failures.push(...group.map(({entry})=>entry.community.name));}
+  }
+  return {results,failures};
 }
 
 function recentCommunityContext(posts: WeversePost[], community: WeverseCommunity): string {
@@ -412,10 +485,10 @@ function normalizeBilingualItems(value: unknown): Array<{ displayName: string; o
   });
 }
 
-function activityCounts(activity: WeverseSettings["fanActivity"]): { postRange: string; commentRange: string; maxPosts: number; maxComments: number } {
-  if (activity === "quiet") return { postRange: "0~1", commentRange: "0~2", maxPosts: 1, maxComments: 2 };
-  if (activity === "lively") return { postRange: "2~4", commentRange: "3~7", maxPosts: 4, maxComments: 7 };
-  return { postRange: "1~3", commentRange: "1~5", maxPosts: 3, maxComments: 5 };
+function activityCounts(activity: WeverseSettings["fanActivity"]) {
+  const posts = contentQuantity(activity === "quiet" ? "wQuietPosts" : activity === "lively" ? "wLivelyPosts" : "wNormalPosts");
+  const comments = contentQuantity(activity === "quiet" ? "wQuietComments" : activity === "lively" ? "wLivelyComments" : "wNormalComments");
+  return {postRange:quantityPrompt(posts), commentRange:quantityPrompt(comments),maxPosts:posts.max??undefined,maxComments:comments.max??undefined};
 }
 
 export async function generateWeverseFanBatch(
@@ -425,7 +498,9 @@ export async function generateWeverseFanBatch(
 ): Promise<{ posts: GeneratedWeverseFanPost[]; comments: GeneratedWeverseFanComment[] }> {
   const resolved = await resolveCommunityApi(community);
   const memberNames = community.memberCharacterIds.map(id => liveMemberName(community, id)).join("、");
-  const counts = activityCounts(options?.activity || "normal");
+  const normalCounts = activityCounts(options?.activity || "normal");
+  const more = options?.includePosts === false && options.targetPost ? contentQuantity("wMore") : null;
+  const counts = more ? {...normalCounts, commentRange:quantityPrompt(more),maxComments:more.max??undefined} : normalCounts;
   const includePosts = options?.includePosts !== false;
   const targetPost = options?.targetPost;
   const now = options?.now ?? new Date();
@@ -578,6 +653,7 @@ export async function generateWeverseScheduleBatch(
         "分类：performance舞台/活动，brand品牌/时尚活动，media节目播出/幕后/采访公开，release作品/预告/专辑发布，anniversary纪念节点。visibility统一public。",
         "实际参加的工作calendarSync=true，安排合理准备与通勤，并参考已有占用时段；上线或播出节点calendarSync=false。busyLevel按手机可用程度填1随时回复、2短暂回复、3忙时等待、4无法看手机；发布节点填1。内部工作和私人生活由手机日历管理。",
         worldlineContextForApp("weverse", {publicEvents:true}).slice(0,2400),
+        publicLiveContext("weverse"),
         `现有 Weverse Schedule：\n${existingRows}`,
         `成员手机日历参考：\n${communityCalendarContext(community, now)}`,
         "memberCharacterIds 只能使用上面提供的真实 ID；团体共同活动可填多个。",
@@ -750,7 +826,7 @@ function liveTranscriptContext(live: WeverseLive, community: WeverseCommunity, n
 
 async function publicLiveComments(community:WeverseCommunity, visible:string, count:number){
  const cfg=await resolveCommunityApi(community);
- const raw=await sendLLMRequest(cfg.apiConfig,cfg.preset,[{role:'system',content:contentPrompt('weverse.live')+fanLanguageRules(loadWeverseState().settings.fanLanguagePreset).join('\n')+'你只生成普通观众的直播评论。只知道已经播出的言语、可见画面和公开日历，不知道主播私下行程、心理、地点和未公开项目。不补造信息；可以不知道、问问题或根据可见线索不确定地猜测。只输出JSON {"comments":[{"displayName":"网名","original":"评论","translated":"中文翻译"}]}。'},{role:'user',content:communityTimeContext(community)+(community.chineseProxyInput !== false ? '\n'+LIVE_CHINESE_PROXY_RULE : '')+'\n已播出的片段：'+visible+'\n生成最多'+count+'条评论。'}],cfg.regexes,undefined,{appId:'weverse',skipOutputRegex:true});
+ const raw=await sendLLMRequest(cfg.apiConfig,cfg.preset,[{role:'system',content:contentPrompt('weverse.live')+fanLanguageRules(loadWeverseState().settings.fanLanguagePreset).join('\n')+'你只生成普通观众的直播评论。只知道已经播出的言语、可见画面和公开日历，不知道主播私下行程、心理、地点和未公开项目。不补造信息；可以不知道、问问题或根据可见线索不确定地猜测。只输出JSON {"comments":[{"displayName":"网名","original":"评论","translated":"中文翻译"}]}。'},{role:'user',content:communityTimeContext(community)+(community.chineseProxyInput !== false ? '\n'+LIVE_CHINESE_PROXY_RULE : '')+'\n'+publicLiveContext('weverse')+'\n已播出的片段：'+visible+'\n生成最多'+count+'条评论。'}],cfg.regexes,undefined,{appId:'weverse',skipOutputRegex:true});
  return normalizeLiveComments(extractJsonObject(raw)?.comments).slice(0,count);
 }
 

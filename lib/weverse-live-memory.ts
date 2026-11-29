@@ -132,7 +132,7 @@ export function buildWeverseLiveMemory(
             live.memorySummaries?.[characterId];
         if(cached?.shared===shared&&cached.fingerprint===weverseLiveFingerprint(group)&&cached.content.trim())
             return [{...group[0],content:cached.content,shared}];
-        return group;
+        return [];
     });
 }
 

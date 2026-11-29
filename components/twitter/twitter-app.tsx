@@ -1,4 +1,6 @@
 "use client";
+import { contentQuantity, quantityTarget } from "@/lib/content-quantity";
+import { syncBilingualEdit, translatePublication } from "@/lib/bilingual-edit";
 import {findTextImageByRef} from '@/lib/text-image-storage';
 import {TextImage} from '@/components/media/text-image';
 
@@ -329,8 +331,14 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
       const snapshot = stateRef.current;
       const previous = [...snapshot.posts.filter(p => p.replyToId === post.id).map(p => p.original), ...(snapshot.deletedCommentFingerprints[post.id] || [])];
       const comments = await generateTwitterComments(snapshot, post, display(post.authorId).name, previous);
-      commit(current => addComments(current, post.id, comments, Date.now()));
-      await processPendingReplies();
+      let added=0;
+      commit(current => {
+        const next=addComments(current,post.id,comments,Date.now());
+        added=next.posts.length-current.posts.length;
+        return next;
+      });
+      const min=contentQuantity("xMore").min;
+      onNotice?.(`本次新增 ${added} 条评论${added<min?`，低于设定的最低 ${min} 条`:""}。`);
     } catch (error) { alert(error instanceof Error ? `生成失败：${error.message}` : "评论刷新失败。"); }
     finally { finishGeneration(); }
   };
@@ -344,25 +352,21 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
       const searchHint = queryHint ? `每条帖子和评论都须与搜索词“${queryHint}”相关；不生成无关内容。` : topicHint ? `所有新帖子都围绕当前热门“${topicHint}”，trend 字段填写这条话题原文。` : "";
       const seenResultText = topicHint || queryHint ? stateRef.current.posts.filter(post => searchResultIds.includes(post.id)).slice(-8).map(post => post.original.slice(0, 90)).join("；") : "";
       const hint = [feedHint, communityHint, searchHint, seenResultText ? `不要重复已经显示的帖子：${seenResultText}` : ""].filter(Boolean).join("。");
-      const desired = topicHint || queryHint ? 10 : 5;
-      const config = stateRef.current.sensitiveTopics;
+      const range = contentQuantity(topicHint || queryHint ? 'xSearch' : targetCommunity ? 'xCommunity' : 'xHome');
+      const desired = quantityTarget(range);
+      const snapshot = stateRef.current;
+      const config = snapshot.sensitiveTopics;
       const specialCount = !targetCommunityId && !topicHint && !queryHint && config.frequency && config.description.trim()
         ? Array.from({ length: desired }, () => Math.random() * 100 < config.frequency).filter(Boolean).length : 0;
-      const batch: Awaited<ReturnType<typeof generateTwitterWorldBatch>> = { posts: [], trends: [] };
-      for (const segment of [{ count: desired - specialCount, sensitive: false }, { count: specialCount, sensitive: true }]) {
-        if (!segment.count) continue;
-        const part = await generateTwitterWorldBatch(stateRef.current, hint, Math.min(5, segment.count), segment.sensitive, targetCommunity ? [...targetCommunity.characterIds, ...(targetCommunity.includeUserPersona ? ["user"] : [])] : []);
-        for (let attempt = 0; attempt < 3 && part.posts.length < segment.count; attempt++) {
-          try {
-            const previous = part.posts.map(post => post.original).slice(-10);
-            const extra = await generateTwitterWorldBatch(stateRef.current, `${hint}。避开已生成的内容：${previous.join("；").slice(0, 800)}`, Math.min(5, segment.count - part.posts.length), segment.sensitive, targetCommunity ? [...targetCommunity.characterIds, ...(targetCommunity.includeUserPersona ? ["user"] : [])] : []);
-            const seen = new Set(part.posts.map(post => post.original.trim()));
-            for (const post of extra.posts) if (!seen.has(post.original.trim())) { part.posts.push(post); seen.add(post.original.trim()); }
-          } catch { break; }
-        }
-        batch.posts.push(...part.posts.slice(0, segment.count));
-        if (!segment.sensitive) batch.trends.push(...part.trends);
-      }
+      const scope = targetCommunityId ? `community:${targetCommunityId}` : topicHint || queryHint ? `search:${topicHint || queryHint}` : 'home';
+      const scoped = snapshot.posts.filter(post => post.refreshScope === scope && !post.replyToId);
+      const recentBatches = [...new Set(scoped.map(post => post.refreshBatch ?? 0))].sort((a, b) => b - a).slice(0, 2);
+      const refreshBatch = (recentBatches[0] ?? 0) + 1;
+      const followupPosts = scoped.filter(post => recentBatches.includes(post.refreshBatch ?? 0) && !post.sensitive && (post.engagement?.comments ?? 0) >= 5)
+        .sort((a,b) => b.createdAt - a.createdAt).slice(0, 6).sort(() => Math.random() - .5).slice(0, 2);
+      const batch = await generateTwitterWorldBatch(snapshot, hint, desired, false, targetCommunity ? [...targetCommunity.characterIds, ...(targetCommunity.includeUserPersona ? ['user'] : [])] : [], followupPosts, specialCount, range.max === null);
+      const seen = new Set<string>();
+      batch.posts = batch.posts.filter(post => { const key = post.original.trim(); if (seen.has(key)) return false; seen.add(key); return true; });
       for (let i = batch.posts.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
         [batch.posts[i], batch.posts[j]] = [batch.posts[j], batch.posts[i]];
@@ -379,15 +383,19 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
           const authorId = `npc:${createTwitterId()}`;
           next = { ...next, accounts: { ...next.accounts, [authorId]: { name: entry.name, handle: accountHandle(entry.handle || entry.name), bio: "", followers: Math.floor(stableFraction(id) * 600), visibility: "public", avatarUrl: STRANGER_AVATAR } } };
           const trend = current.trends.find(t => t.label === topicHint) || trends.find(t => t.label === entry.trend) || current.trends.find(t => t.label === entry.trend);
-          const post: TwitterPost = { id, authorId, original: entry.original, translated: entry.translated, imageDescription: entry.imageDescription || undefined, sensitive: entry.sensitive || undefined, trendId: targetCommunity ? undefined : trend?.id, communityId: targetCommunity?.id, createdAt: postTimes[index], engagement: engagementFor(id, next.accounts[authorId].followers, entry.comments.length), commentsGenerated: true };
+          const post: TwitterPost = { id, authorId, refreshScope: scope, refreshBatch, original: entry.original, translated: entry.translated, imageDescription: entry.imageDescription || undefined, sensitive: entry.sensitive || undefined, trendId: targetCommunity ? undefined : trend?.id, communityId: targetCommunity?.id, createdAt: postTimes[index], engagement: engagementFor(id, next.accounts[authorId].followers, entry.comments.length), commentsGenerated: true };
           next = { ...next, posts: [...next.posts, post] };
           next = addComments(next, id, entry.comments, now);
         });
+        for (const extra of batch.followups ?? []) {
+          if (next.posts.some(post => post.id === extra.postId && post.refreshScope === scope)) next = addComments(next, extra.postId, extra.comments, now);
+        }
         return next;
       });
       if (topicHint || queryHint) setSearchResultIds(ids => [...ids, ...generatedIds]);
       setFeedHint("");
-      await processPendingReplies();
+      const minimum = range.min;
+      onNotice?.(`本次新增 ${generatedIds.length} 条${generatedIds.length < minimum ? `，低于设定的最低 ${minimum} 条` : ""}。`);
     } catch (error) { alert(error instanceof Error ? `生成失败：${error.message}` : "动态刷新失败。"); }
     finally { finishGeneration(); setSearchLoading(false); if (targetCommunityId) setCommunityBusyKind(null); }
   };
@@ -397,7 +405,8 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
       const labels = await generateTwitterTrends(stateRef.current);
       commit(current => ({ ...current, trends: labels.map(label => ({ id: createTwitterId(), label, scope: "world" as const, volume: Math.round(90 + stableFraction(label) * 9500), createdAt: Date.now() })) }));
       setTrendFilter(null);
-      await processPendingReplies();
+      const min=contentQuantity("xTrends").min;
+      onNotice?.(`本次新增 ${labels.length} 条趋势${labels.length<min?`，低于设定的最低 ${min} 条`:""}。`);
     } catch (error) { alert(error instanceof Error ? `生成失败：${error.message}` : "热门刷新失败。"); }
     finally { finishGeneration(); }
   };
@@ -410,11 +419,12 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
         const conversations = generated.map(item => {
           const id = `npc:${createTwitterId()}`;
           accounts[id] = { name: item.name, handle: accountHandle(item.handle || item.name), bio: "", visibility: "public" as const, avatarUrl: STRANGER_AVATAR };
-          return { id: createTwitterId(), characterId: id, recipientAccountId: id, userAccountId: activeAccount, stranger: true, mode: "real" as const, messages: [{ id: createTwitterId(), role: "character" as const, original: item.original, translated: item.translated, createdAt: Date.now() }], createdAt: Date.now() };
+          return { id: createTwitterId(), characterId: id, recipientAccountId: id, userAccountId: activeAccount, stranger: true, mode: "real" as const, messages: item.messages.map((message,index)=>({ id: createTwitterId(), role: "character" as const, original: message.original, translated: message.translated, createdAt: Date.now()+index })), createdAt: Date.now() };
         });
         return { ...current, accounts, conversations: [...conversations, ...current.conversations] };
       });
-      await processPendingReplies();
+      const minimum = contentQuantity("xDm").min;
+      onNotice?.(`本次收到 ${generated.length} 位陌生人的私信${generated.length < minimum ? `，低于设定的最低 ${minimum} 位` : ""}。`);
     } catch (error) { alert(error instanceof Error ? `生成失败：${error.message}` : "私信刷新失败。"); }
     finally { finishGeneration(); }
   };
@@ -482,15 +492,25 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
     }
     catch { alert("保存图片失败。"); }
   };
-  const publish = () => {
+  const [publishLanguage, setPublishLanguage] = useState("");
+  const [translationBusy, setTranslationBusy] = useState(false);
+  useEffect(() => { if (!compose) setPublishLanguage(""); }, [compose]);
+  const publish = async () => {
     const text = draft.trim();
-    if (mediaBusy)return;
+    if (mediaBusy || translationBusy)return;
     if (!text && !composeMedia && !imageRefs.length && !imageRef && !textImageDescription && !pollEnabled && composeKind !== "quote") return;
     const id = createTwitterId();
     const authorId = activeAccount === "user" || stateRef.current.accounts[activeAccount] ? activeAccount : "user";
     const target = composeTarget;
     const kind = composeKind;
-    commit(current => ({ ...current, posts: [...current.posts, { id, authorId, original: text, media:composeMedia || undefined, imageRef: imageRefs[0] || imageRef || undefined, imageRefs: imageRefs.length ? imageRefs : undefined, imageDescription: textImageDescription || undefined, communityId: composeCommunityId || undefined, replyToId: kind === "reply" ? target || undefined : undefined, quotePostId: kind === "quote" ? target || undefined : undefined, replyPermission, location: locationDraft.trim() || undefined, poll: pollEnabled && pollOptions.filter(Boolean).length >= 2 ? { options: pollOptions.filter(Boolean), votes: pollOptions.filter(Boolean).map(() => 0) } : undefined, createdAt: Date.now(), engagement: kind === "reply" ? undefined : engagementFor(id, (authorId === "user" ? current.profile : current.accounts[authorId])?.followers), commentsGenerated: false }], pendingReplies: kind === "reply" && target ? [...current.pendingReplies, { id: createTwitterId(), commentId: id, targetPostId: target, createdAt: Date.now(), attempts: 0 }] : current.pendingReplies }));
+    let original = text;
+    if (text && publishLanguage.trim() && kind !== "reply") {
+      setTranslationBusy(true);
+      try { original = await translatePublication(text, publishLanguage, "twitter"); }
+      catch(error) { onNotice?.(error instanceof Error ? error.message : "翻译失败"); return; }
+      finally { setTranslationBusy(false); }
+    }
+    commit(current => ({ ...current, posts: [...current.posts, { id, authorId, original, translated: original !== text ? text : undefined, media:composeMedia || undefined, imageRef: imageRefs[0] || imageRef || undefined, imageRefs: imageRefs.length ? imageRefs : undefined, imageDescription: textImageDescription || undefined, communityId: composeCommunityId || undefined, replyToId: kind === "reply" ? target || undefined : undefined, quotePostId: kind === "quote" ? target || undefined : undefined, replyPermission, location: locationDraft.trim() || undefined, poll: pollEnabled && pollOptions.filter(Boolean).length >= 2 ? { options: pollOptions.filter(Boolean), votes: pollOptions.filter(Boolean).map(() => 0) } : undefined, createdAt: Date.now(), engagement: kind === "reply" ? undefined : engagementFor(id, (authorId === "user" ? current.profile : current.accounts[authorId])?.followers), commentsGenerated: false }], pendingReplies: kind === "reply" && target ? [...current.pendingReplies, { id: createTwitterId(), commentId: id, targetPostId: target, createdAt: Date.now(), attempts: 0 }] : current.pendingReplies }));
     if(composeMedia)markMediaSent(id);setComposeMedia(null);
     setDraft(""); setImageRef(""); setImageRefs([]); setTextImageDescription(""); setPollEnabled(false); setPollOptions(["", ""]); setLocationDraft(""); setCompose(false); setComposeTarget(null); setComposeCommunityId(null);
     if (kind !== "reply") { setTab("home"); setFeedMode("forYou"); }
@@ -786,10 +806,23 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
     {communityId && selectedCommunity && <div className={styles.page}><div className={styles.pageHeader}><button onClick={() => { setCommunityId(null); setCommunityFootprintId(null); setFootprintActorId(null); }} aria-label="返回"><ArrowLeft size={21} /></button><b>社群</b><button onClick={() => openManagement({ initialTab: "communities" })}>设置</button></div><div className={styles.pageScroll} onTouchStart={event => { communityPullStartRef.current = event.currentTarget.scrollTop <= 1 ? event.touches[0].clientY : null; }} onTouchMove={event => { if (communityPullStartRef.current !== null) setCommunityPullDistance(Math.max(0, Math.min(175, event.touches[0].clientY - communityPullStartRef.current))); }} onTouchEnd={event => { const start = communityPullStartRef.current; communityPullStartRef.current = null; setCommunityPullDistance(0); if (start !== null && event.changedTouches[0].clientY - start > 140) void refreshWorld(communityId); }}><div className={styles.banner}>{selectedCommunity.bannerUrl && <StoredImage imageRef={selectedCommunity.bannerUrl} />}</div><div className={styles.communityInfo}><Avatar image={selectedCommunity.avatarUrl} label={selectedCommunity.name} size="large" /><div className={styles.communityQuickActions}><button onClick={() => { setSelectedAccounts([]); setPicker("post"); }} disabled={busy}>叫 TA 过来</button><button onClick={() => { setCommunityFootprintId(communityId); setFootprintActorId(null); }}>查看足迹</button></div><h2>{selectedCommunity.name}</h2><span>{selectedCommunity.fans.toLocaleString()} 位粉丝 · {selectedCommunity.characterIds.length + (selectedCommunity.communityCharacterIds || []).length} 位关联人物</span>{selectedCommunity.description && <p>{selectedCommunity.description}</p>}<p>{[...selectedCommunity.characterIds, ...(selectedCommunity.communityCharacterIds || [])].map(id => display(id).name).join("、")}</p></div>{(communityPullDistance > 12 || communityBusyKind && !communityFootprintId) && <div className={styles.pullStatus}><RefreshCw size={16} className={communityBusyKind ? styles.spinning : ""} />{communityBusyKind ? communityBusyKind === "characters" ? "正在生成关联角色动态…" : "正在生成社群成员动态…" : communityPullDistance > 140 ? "松开刷新社群" : "继续下拉"}</div>}{communityFootprintId === communityId ? <><div className={styles.footprintTitle}><button onClick={() => { setCommunityFootprintId(null); setFootprintActorId(null); }}><ArrowLeft size={17} />返回社群</button><b>角色在该社群的足迹</b></div><div className={styles.footprintChoices}>{[...selectedCommunity.characterIds, ...(selectedCommunity.communityCharacterIds || [])].map(id => <button key={id} className={footprintActorId === id ? styles.footprintSelected : ""} onClick={() => setFootprintActorId(id)}>{display(id).name}</button>)}</div>{footprintActorId && <>{state.actions.filter(action => action.communityId === communityId && action.actorId.replace(/:alt$/, "") === footprintActorId && action.kind === "like").map(action => <button key={action.id} className={styles.footprintLike} onClick={() => setThreadId(action.targetPostId)}><Heart size={17} />{display(footprintActorId).name} 喜欢了社群帖子 · {timestamp(action.createdAt)}</button>)}{state.posts.filter(post => post.communityId === communityId && post.authorId.replace(/:alt$/, "") === footprintActorId).sort((a, b) => b.createdAt - a.createdAt).map(post => renderPost(post))}{!state.actions.some(action => action.communityId === communityId && action.actorId.replace(/:alt$/, "") === footprintActorId) && !state.posts.some(post => post.communityId === communityId && post.authorId.replace(/:alt$/, "") === footprintActorId) && <div className={styles.empty}>TA 还没有留下足迹</div>}</>}</> : posts.filter(post => post.communityId === communityId).map(post => renderPost(post))}</div><button className={`${styles.fab} ${styles.communityFab}`} onClick={() => { setComposeCommunityId(communityId); openComposer(); }} aria-label="在社群发帖">＋</button></div>}
 
     {postMenuId && <div className={styles.overlay} onClick={() => setPostMenuId(null)}><div className={styles.repostSheet} onClick={event => event.stopPropagation()}><div className={styles.sheetGrip} />{(() => { const authorId = state.posts.find(p => p.id === postMenuId)?.authorId || ""; return !state.posts.find(p => p.id === postMenuId)?.repostOfId && (authorId.startsWith("user") || state.importedCharacterIds.includes(authorId.replace(/:alt$/, "")) || !!state.communityCharacters[authorId]); })() && <button onClick={() => { const post = state.posts.find(p => p.id === postMenuId); setEditPostDraft(post?.original || ""); setEditPostTranslationDraft(post?.translated || ""); setEditPostId(postMenuId); setPostMenuId(null); }}>编辑内容</button>}<button onClick={() => { deletePost(postMenuId); setPostMenuId(null); }}>删除{state.posts.find(p => p.id === postMenuId)?.replyToId ? "评论" : state.posts.find(p => p.id === postMenuId)?.repostOfId ? "转帖" : "帖子"}</button></div></div>}
-    {editPostId && <div className={styles.overlay} onClick={() => setEditPostId(null)}><div className={styles.sheet} onClick={event => event.stopPropagation()}><div className={styles.sheetHeader}><b>编辑内容</b><button onClick={() => setEditPostId(null)}><X size={18} /></button></div><div className={styles.dmEditArea}><label>原文<textarea value={editPostDraft} onChange={event => setEditPostDraft(event.target.value)} /></label>{!state.posts.find(p => p.id === editPostId)?.authorId.startsWith("user") && <label>中文译文（可选）<textarea value={editPostTranslationDraft} onChange={event => setEditPostTranslationDraft(event.target.value)} /></label>}<button onClick={() => { if (!editPostDraft.trim()) return; commit(current => ({ ...current, posts: current.posts.map(p => p.id === editPostId ? { ...p, original: editPostDraft.trim(), translated: p.authorId.startsWith("user") ? undefined : editPostTranslationDraft.trim() || undefined } : p) })); setEditPostId(null); }}>保存</button></div></div></div>}
+    {editPostId && <div className={styles.overlay} onClick={() => setEditPostId(null)}><div className={styles.sheet} onClick={event => event.stopPropagation()}><div className={styles.sheetHeader}><b>编辑内容</b><button onClick={() => setEditPostId(null)}><X size={18} /></button></div><div className={styles.dmEditArea}><label>原文<textarea value={editPostDraft} onChange={event => setEditPostDraft(event.target.value)} /></label>{(!!state.posts.find(p => p.id === editPostId)?.translated || !state.posts.find(p => p.id === editPostId)?.authorId.startsWith("user")) && <label>中文译文（可选）<textarea value={editPostTranslationDraft} onChange={event => setEditPostTranslationDraft(event.target.value)} /></label>}<button disabled={translationBusy} onClick={async () => {
+      const post = stateRef.current.posts.find(item => item.id === editPostId);
+      if (!post || !editPostDraft.trim() || translationBusy) return;
+      setTranslationBusy(true);
+      try {
+        const original = editPostDraft.trim(), translated = editPostTranslationDraft.trim();
+        const pair = post.translated && post.translated !== post.original
+          ? await syncBilingualEdit({appId:"twitter",beforeOriginal:[post.original],beforeChinese:[post.translated],original:[original],chinese:[translated],bilingual:true})
+          : {original:[original],chinese:[translated]};
+        commit(current => ({ ...current, posts: current.posts.map(item => item.id === editPostId ? { ...item, original: pair.original[0], translated: pair.chinese[0] || undefined } : item) }));
+        setEditPostId(null);
+      } catch(error) { onNotice?.(error instanceof Error ? error.message : "翻译失败"); }
+      finally { setTranslationBusy(false); }
+    }}>保存</button></div></div></div>}
     {repostTarget && <div className={styles.overlay} onClick={() => setRepostTarget(null)}><div className={styles.repostSheet} onClick={event => event.stopPropagation()}><div className={styles.sheetGrip} /><button onClick={() => repost(repostTarget)}><Repeat2 size={23} />{state.posts.some(p => p.repostOfId === repostTarget && p.authorId === activeAccount) ? "撤销转帖" : "转帖"}</button><button onClick={() => { const id = repostTarget; setRepostTarget(null); openComposer("quote", id); }}><MessageCircle size={23} />引用</button></div></div>}
 
-    {compose && <div className={`${styles.page} ${styles.composePage}`}><div className={styles.composeHeader}><button onClick={() => { setCompose(false); setComposeCommunityId(null); setComposeTarget(null); }} aria-label="取消"><X size={24} /></button><button className={styles.publish} onClick={publish} disabled={mediaBusy || (!composeMedia && !textImageDescription && !draft.trim() && !imageRefs.length && !pollEnabled && composeKind !== "quote")}>{composeKind === "reply" ? "回复" : "发帖"}</button></div><div className={styles.composeScroll}>
+    {compose && <div className={`${styles.page} ${styles.composePage}`}><div className={styles.composeHeader}><button onClick={() => { setCompose(false); setComposeCommunityId(null); setComposeTarget(null); }} aria-label="取消"><X size={24} /></button><button className={styles.publish} onClick={() => void publish()} disabled={translationBusy || mediaBusy || (!composeMedia && !textImageDescription && !draft.trim() && !imageRefs.length && !pollEnabled && composeKind !== "quote")}>{composeKind === "reply" ? "回复" : "发帖"}</button></div><div className={styles.composeScroll}>
       <div className={styles.composeAuthorLine}><button onClick={() => { if (!state.accounts["user:alt"]) { openManagement({ initialAccountId: "user:alt", closeOnSave: true }); return; } setActiveAccount(id => id === "user" ? "user:alt" : "user"); }} title="切换我的主账号与副账号" aria-label="切换发帖身份"><Avatar image={currentUserAccount.avatarUrl} label={currentUserAccount.name} /></button>{composeKind === "reply" && composeTarget && <span>回复 @{display(state.posts.find(p => p.id === composeTarget)?.authorId || "user").handle}</span>}</div>
       <div className={styles.composeBody}><textarea autoFocus value={draft} onChange={event => setDraft(event.target.value)} placeholder={composeKind === "reply" ? "发布你的回复" : "有什么新鲜事？"} maxLength={1200} /></div>
       {composeKind === "quote" && composeTarget && state.posts.find(p => p.id === composeTarget) && <div className={styles.composeQuote}><button className={styles.removeQuote} onClick={() => { setComposeKind("post"); setComposeTarget(null); }} aria-label="移除引用"><X size={16} /></button><div><Avatar image={display(state.posts.find(p => p.id === composeTarget)!.authorId).avatarUrl} label={display(state.posts.find(p => p.id === composeTarget)!.authorId).name} /><b>{display(state.posts.find(p => p.id === composeTarget)!.authorId).name}</b><span>@{display(state.posts.find(p => p.id === composeTarget)!.authorId).handle}</span></div><p>{state.posts.find(p => p.id === composeTarget)!.translated || state.posts.find(p => p.id === composeTarget)!.original}</p></div>}
@@ -797,6 +830,7 @@ export function TwitterApp({ onClose, onNotice: externalNotice }: Props) {
       {pollEnabled && <div className={styles.pollEditor}>{pollOptions.map((option, index) => <input key={index} value={option} onChange={event => setPollOptions(current => current.map((v, i) => i === index ? event.target.value : v))} placeholder={`选项 ${index + 1}`} />)}<button onClick={() => setPollOptions(current => [...current, ""])}>添加选项</button><button onClick={() => setPollEnabled(false)}>移除投票</button></div>}
       {locationDraft && <button className={styles.composeLocation} onClick={() => setLocationDraft("")}><MapPin size={15} />{locationDraft} ×</button>}
       <div className={styles.cameraRail}><button onClick={() => { setImagePrompt(""); setImagePromptOpen(true); }} aria-label="描述图片并生成"><Camera size={31} /><span>描述图片</span></button>{imageRefs.map((ref, i) => <button key={i} onClick={() => setImageRefs(current => current.filter((_, j) => j !== i))}><StoredImage imageRef={ref} /></button>)}</div>
+      {composeKind !== "reply" && <details className={styles.composeTranslation} onToggle={event => { if (!event.currentTarget.open) setPublishLanguage(""); }}><summary>翻译</summary><label>目标语言<input placeholder="例如英语、日语、韩语" value={publishLanguage} maxLength={60} disabled={translationBusy} onChange={event => setPublishLanguage(event.target.value)} /></label></details>}
       <div className={styles.replyPermission}><button tabIndex={-1}><MessageCircle size={15} />{replyPermission === "everyone" ? "所有人可以回复" : replyPermission === "following" ? "关注的账号可以回复" : "仅提及的账号可以回复"}<ChevronDown size={15} /></button><select value={replyPermission} onChange={event => setReplyPermission(event.target.value as typeof replyPermission)} aria-label="谁可以回复"><option value="everyone">所有人可以回复</option><option value="following">关注的账号可以回复</option><option value="mentioned">仅提及的账号可以回复</option></select></div>
     </div><div className={styles.composeToolbar}><input ref={fileInputRef} type="file" multiple accept="image/*" hidden onChange={event => { void uploadImage(event); }} /><input ref={cameraInputRef} type="file" accept="image/*" capture="environment" hidden onChange={event => { void uploadImage(event); }} /><button onClick={() => fileInputRef.current?.click()} title="打开设备相册"><ImagePlus size={22} /></button><button type="button" aria-label="选择GIF" onClick={()=>pickMedia("post","gif")}><span style={{border:"1.5px solid currentColor",borderRadius:4,fontSize:11,padding:2}}>GIF</span></button><button type="button" aria-label="选择实况视频" onClick={()=>pickMedia("post","live")}><span style={{fontSize:23}}>◉</span></button><button onClick={() => cameraInputRef.current?.click()} title="拍照"><Camera size={22} /></button><button onClick={() => setPollEnabled(open => !open)} title="投票"><ListPlus size={22} /></button><button onClick={() => setLocationOpen(true)} title="添加位置"><MapPin size={22} /></button></div></div>}
     <input ref={mediaInput} type="file" hidden onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void readMedia(file,mediaTarget.current);}}/>

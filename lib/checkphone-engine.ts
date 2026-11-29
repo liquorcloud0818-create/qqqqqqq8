@@ -1159,7 +1159,7 @@ function mergeChatPayload(
         });
       }),
       (item) => normalizeEntityName(item.name) || item.id,
-    ).slice(0, 8),
+    ),
     momentsFeed: mergeBy(
       realPayload.momentsFeed,
       (supplemental?.momentsFeed ?? []).filter(

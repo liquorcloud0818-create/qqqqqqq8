@@ -1275,7 +1275,6 @@
        drop/lift 是用户校准/JS 实测的物理像素，除以 zoom 抵消壳内再放大。 */
     margin-top: calc(-1 * var(--status-bar-drop, 0px) / var(--shell-zoom, 1));
     transform: translate3d(0, calc(-1 * var(--mobile-keyboard-lift, 0px) / var(--shell-zoom, 1)), 0);
-    transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
     will-change: transform;
   }
 

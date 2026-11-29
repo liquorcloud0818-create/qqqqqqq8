@@ -173,13 +173,29 @@ export function selectRecentPublicWorldEvents(events:WorldlineEvent[],now=Date.n
  const normal=recent.filter(e=>!e.liveSource),lives=recent.filter(e=>e.liveSource);
  return [...normal.slice(0,Math.max(0,limit-Math.min(2,lives.length))),...lives.slice(0,normal.length?2:limit),...normal.slice(Math.max(0,limit-Math.min(2,lives.length)))].slice(0,limit).sort((a,b)=>Date.parse(b.endsAt||b.occurredAt)-Date.parse(a.endsAt||a.occurredAt));
 }
-export function ensureLiveWorldEvent(worldId:string|undefined,source:LiveEventSource,base:Pick<WorldlineEvent,"title"|"occurredAt"|"endsAt"|"people">){
+/** Public audience prompts only. Role knowledge is projected separately. */
+export function publicLiveContext(appId: string, now = Date.now()): string {
+ const world = activeWorldline();
+ if (!world || !worldlineEnabledForApp(world, appId)) return "";
+ const events = recentPublicLiveEvents(world.events, now);
+ return events.length ? "近期可选的公开直播话题（观众可能看过，也可能没看过）：\n" +
+   events.map(event => `${event.title}：${event.detail.slice(0, 400)}`).join("\n") : "";
+}
+
+function recentPublicLiveEvents(events: WorldlineEvent[], now: number) {
+ return events.filter(event => {
+   const end = Date.parse(event.endsAt || event.occurredAt);
+   return event.liveSource && event.visibility === "public" && liveEventReady(event) && end <= now && now - end <= 14 * 86400000;
+ }).sort((a,b) => (b.endsAt || b.occurredAt).localeCompare(a.endsAt || a.occurredAt)).slice(0, 3);
+}
+
+export function ensureLiveWorldEvent(worldId:string|undefined,source:LiveEventSource,base:Pick<WorldlineEvent,"title"|"occurredAt"|"endsAt"|"people">, detail = ""){
  const state=loadWorldlineState(),key=source.platform+":"+source.id;
  if(!worldId||state.dismissedLives?.includes(key))return;
  const existing=state.worlds.flatMap(w=>w.events).find(e=>e.liveSource?.platform===source.platform&&e.liveSource.id===source.id);
  if(existing)return existing;
  const world=state.worlds.find(w=>w.id===worldId);if(!world)return;
- const now=new Date().toISOString(),event:WorldlineEvent={...base,id:"live:"+key,detail:"",category:"直播",visibility:"public",locked:true,createdAt:now,updatedAt:now,liveSource:{...source,state:"pending"}};
+ const now=new Date().toISOString(),event:WorldlineEvent={...base,id:"live:"+key,detail,category:"直播",visibility:"public",locked:true,createdAt:now,updatedAt:now,liveSource:{...source,state:detail.trim()?"ready":"pending"}};
  saveWorldlineState({...state,worlds:state.worlds.map(w=>w.id===worldId?{...w,events:[...w.events,event]}:w)});
  return event;
 }
