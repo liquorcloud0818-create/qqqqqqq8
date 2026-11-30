@@ -71,9 +71,13 @@ export async function fetchExternalApi(url: string, init: RequestInit = {}): Pro
         });
       }
     }
-    data = entries;
-    dataType = "formData";
-    headers.set("Content-Type", "multipart/form-data");
+   data = entries;
+dataType = "formData";
+
+const boundary =
+  `----RabbitBoundary${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`;
+
+headers.set("Content-Type", `multipart/form-data; boundary=${boundary}`);
   } else if (typeof init.body === "string") {
     data = init.body;
   } else if (init.body != null) {
