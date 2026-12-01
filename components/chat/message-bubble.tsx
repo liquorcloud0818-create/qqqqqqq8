@@ -1850,7 +1850,8 @@ function StickerBubble({ msg, characterId }: { msg: ChatMessage; characterId?: s
 function QuoteBubble({ msg, quotedSenderName, displayContent, defaultTranslationExpanded = false, inlineKktMeta }: { msg: ChatMessage; quotedSenderName?: string; displayContent?: string; defaultTranslationExpanded?: boolean; inlineKktMeta?: ReactNode }) {
     const d = msg.mediaData;
     // Old saved quotes may still include "original | translation".
-    const originalPreview = d?.quotePreview
+    const quotedMessage=d?.quoteMessageId?loadChatMessages(msg.sessionId).find(m=>m.id===d.quoteMessageId):undefined;
+    const originalPreview = quotedMessage?.mediaType === "image" ? "[图片]" : d?.quotePreview
         ? (splitBilingualText(d.quotePreview)?.original || d.quotePreview.split(/\s+\|\s+/)[0])
         : "";
     return (

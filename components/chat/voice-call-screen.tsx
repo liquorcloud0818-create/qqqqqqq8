@@ -370,7 +370,7 @@ export function VoiceCallScreen({ session, character, onEnd, onConnect, initiato
 
     const deleteSubtitle = useCallback((id: string) => {
         if (["PROCESSING", "CONNECTING", "ENDED"].includes(stateRef.current)) return;
-        if (!subtitles.some(s => s.id === id && s.role === "assistant")) return;
+        if (!subtitles.some(s => s.id === id)) return;
         audioTokenRef.current++; audioAbortRef.current?.(); audioAbortRef.current = null;
         setPlayingSubtitleId(null); subtitleAudioCacheRef.current.delete(id);
         deleteChatMessagesByIds(session.id, [id]);

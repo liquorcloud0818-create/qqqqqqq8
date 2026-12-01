@@ -107,9 +107,9 @@ export async function generateCityHistoryBatch(mode:'world'|'friends'|'private'|
  for(const cohort of batchesByApi.values()){
  const requested=cohort.flatMap(batch=>batch.slots.map(slot=>({...slot,author:batch.author})));
  const result=await askCity(
-   '按 slots 为 iCity 批量补写历史日记。只返回 JSON {posts:[{id,text,title,translation,photos,npcId,name,handle}]}。逐篇原样返回对应 id，按该项日期和可见范围写，只使用该 writer 及该日期的 dailyContext，不得串用其他人的资料，不能把未来事实写进过去。repeatable 是 true 的槽允许多篇不同内容使用同一个 id，其余每个 id 只能用一次。日程是计划，不能当成已发生。私人信息只可用于私密日记，世界和好友可见日记使用网名，不暴露私密经历。外语正文和简体中文译文在同一次输出，中文正文无需重复翻译。配图选填，每篇最多 3 条中文画面描述。' +
+   '按 slots 为 iCity 批量补写历史日记。只返回 JSON {posts:[{id,text,title,translation,photos,npcId,name,handle}]}。逐篇原样返回对应 id，按该项日期和可见范围写，按该 writer 自己的 diaryStyle 写作，只使用该 writer 及该日期的 dailyContext，不得串用其他人的资料，不能把未来事实写进过去。repeatable 是 true 的槽允许多篇不同内容使用同一个 id，其余每个 id 只能用一次。日程是计划，不能当成已发生。私人信息只可用于私密日记，世界和好友可见日记使用网名，不暴露私密经历。外语正文和简体中文译文在同一次输出，中文正文无需重复翻译。配图选填，每篇最多 3 条中文画面描述。' +
    (mode==='world'?'写不同匿名网友的生活，语气和题材各异。可沿用该日资料中的 npcId，避免重复。':'始终按该角色人设、当天已知信息和语言写，私密日记可细写心绪。'),
-   {writers:cohort.map(({author,slots,dailyContext})=>({author,slots:slots.map(({id,date,scope,repeatable})=>({id,date,scope,repeatable})),dailyContext}))},cohort[0].author||undefined,
+   {writers:cohort.map(({author,slots,dailyContext})=>({author,diaryStyle:state.accounts.find(a=>a.id===author)?.diaryStyle||"",slots:slots.map(({id,date,scope,repeatable})=>({id,date,scope,repeatable})),dailyContext}))},cohort[0].author||undefined,
  );
  const accepted = new Set<string>();
  for(const p of Array.isArray(result.posts)?result.posts:[]){

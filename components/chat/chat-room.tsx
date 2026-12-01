@@ -529,6 +529,7 @@ function formatKktChatClock(dateStr: string): string {
 }
 
 function chatQuotePreview(message: ChatMessage): string {
+    if (message.mediaType === "image") return "[图片]";
     if (message.mediaType === "audio") {
         const raw = message.mediaData?.label || message.mediaData?.synthesizedFromText || message.content || "";
         const speech = displayCallSpeech(originalCallSpeech(raw));
@@ -1768,8 +1769,8 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             }
         }
         if (!fuzzy) return {};
-        const voicePreview = fuzzy.mediaType === "audio" ? {quotePreview: chatQuotePreview(fuzzy)} : {};
-        if (!session.isGroup) return fuzzy.mediaType === "audio" ? {quoteMessageId:fuzzy.id,quoteRole:fuzzy.role,...voicePreview} : {};
+        const voicePreview = (fuzzy.mediaType === "audio" || fuzzy.mediaType === "image") ? {quotePreview: chatQuotePreview(fuzzy)} : {};
+        if (!session.isGroup) return (fuzzy.mediaType === "audio" || fuzzy.mediaType === "image") ? {quoteMessageId:fuzzy.id,quoteRole:fuzzy.role,...voicePreview} : {};
         if (fuzzy.role === "user") {
             return {
                 ...voicePreview,

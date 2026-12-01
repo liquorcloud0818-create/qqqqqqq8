@@ -474,6 +474,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
   const [categorizing, setCategorizing] = useState<ShoppingProduct|null>(null);
   const [categoryEditorOpen, setCategoryEditorOpen] = useState(false);
   const [categoryName, setCategoryName] = useState("");
+  const [categoryPrompt, setCategoryPrompt] = useState("");
   const [categoryMatch, setCategoryMatch] = useState<ShoppingCustomCategory["match"]>("store");
   const [editingCategoryId, setEditingCategoryId] = useState<string | null>(null);
   const [confirmCatalogDelete, setConfirmCatalogDelete] = useState<ShoppingProduct | null>(null);
@@ -811,7 +812,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
     const existing = catalogCategoryDefinitions(mode, state.region, state.customCategories).find(item => item.title.toLocaleLowerCase() === title.toLocaleLowerCase() && item.id !== editingCategoryId);
     if (existing) { setError("这个分类已经存在。"); return; }
     const id = editingCategoryId || `custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const custom: ShoppingCustomCategory = { id, title, subtitle: categoryMatch === "store" ? "店铺专门入口" : categoryMatch === "brand" ? "品牌专门入口" : "自定义品类", match: categoryMatch, mode };
+    const custom: ShoppingCustomCategory = { id, title, generationPrompt: categoryPrompt.trim(), subtitle: categoryMatch === "store" ? "店铺专门入口" : categoryMatch === "brand" ? "品牌专门入口" : "自定义品类", match: categoryMatch, mode };
     persist(current => {
       const customCategories = [...current.customCategories.filter(item => item.id !== id), custom];
       const definitions = catalogCategoryDefinitions(mode, current.region, customCategories);
@@ -823,7 +824,7 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
     if (mode === "food") setFoodCategoryId(id); else setSelectedCategoryId(id);
     setEditingCategoryId(null);
     setCategoryEditorOpen(false);
-    setCategoryName("");
+    setCategoryName(""); setCategoryPrompt("");
   }
 
   function deleteCustomCategory(id: string) {
@@ -1583,8 +1584,8 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
                       </button>
                     );
                   })}
-                  <button type="button" onClick={() => { setEditingCategoryId(null); setCategoryName(""); setCategoryMatch("store"); setCategoryEditorOpen(true); }} style={{ flex: "0 0 auto", border: "1px dashed #ff6b00", background: "#fff", color: "#ff6b00", borderRadius: 18, padding: "0 13px", fontSize: 12 }}>＋ 自定义</button>
-                  {state.customCategories.find(category => category.mode === currentMode && category.id === (selectedTab === "food" ? foodCategoryId : selectedCategoryId)) && <button type="button" onClick={() => { const category = state.customCategories.find(item => item.id === (selectedTab === "food" ? foodCategoryId : selectedCategoryId)); if (!category) return; setEditingCategoryId(category.id); setCategoryName(category.title); setCategoryMatch(category.match); setCategoryEditorOpen(true); }} style={{ flex: "0 0 auto", border: "1px solid #eee", background: "#fff", color: "#666", borderRadius: 18, padding: "0 12px", fontSize: 12 }}>编辑此分类</button>}
+                  <button type="button" onClick={() => { setEditingCategoryId(null); setCategoryName(""); setCategoryPrompt(""); setCategoryMatch("store"); setCategoryEditorOpen(true); }} style={{ flex: "0 0 auto", border: "1px dashed #ff6b00", background: "#fff", color: "#ff6b00", borderRadius: 18, padding: "0 13px", fontSize: 12 }}>＋ 自定义</button>
+                  {state.customCategories.find(category => category.mode === currentMode && category.id === (selectedTab === "food" ? foodCategoryId : selectedCategoryId)) && <button type="button" onClick={() => { const category = state.customCategories.find(item => item.id === (selectedTab === "food" ? foodCategoryId : selectedCategoryId)); if (!category) return; setEditingCategoryId(category.id); setCategoryName(category.title); setCategoryPrompt(category.generationPrompt || ""); setCategoryMatch(category.match); setCategoryEditorOpen(true); }} style={{ flex: "0 0 auto", border: "1px solid #eee", background: "#fff", color: "#666", borderRadius: 18, padding: "0 12px", fontSize: 12 }}>编辑此分类</button>}
                 </div>
               </div>
             ) : null}
@@ -2459,8 +2460,9 @@ export function ShoppingApp({ onClose, visible = true, onIdle, onBusyChange }: S
         <input className="ui-input" aria-label="分类名称" placeholder="例如 APPLE、星巴克、丝芙兰" value={categoryName} onChange={event => setCategoryName(event.target.value)} maxLength={32} />
         <div style={{ display: "flex", gap: 8, marginTop: 12 }}>{(["store", "brand", "type"] as const).map(match => <button type="button" key={match} onClick={() => setCategoryMatch(match)} style={{ flex: 1, padding: 10, borderRadius: 12, background: categoryMatch === match ? "#fff3e9" : "#fff", border: categoryMatch === match ? "1px solid #ff6b00" : "1px solid #ddd", fontSize: 12 }}>{match === "store" ? "店铺" : match === "brand" ? "品牌" : "品类"}</button>)}</div>
         <p style={{ fontSize: 11, color: "#777" }}>已有商品和以后新生成的商品，符合此店铺／品牌／品类的会自动出现在入口里。</p>
-        <button type="button" onClick={saveCustomCategory} disabled={!categoryName.trim()} style={{ width: "100%", padding: 11, border: 0, borderRadius: 13, color: "#fff", background: "#ff6b00" }}>保存分类</button>
-        {editingCategoryId && <button type="button" onClick={() => deleteCustomCategory(editingCategoryId)} style={{ width: "100%", padding: 9, border: 0, background: "transparent", color: "#dc2626", marginTop: 9 }}>删除这个分类（保留商品）</button>}
+        <label style={{display:"grid",gap:6,fontSize:12,margin:"12px 0"}}>生成提示词（可选）<textarea className="ui-input" rows={3} value={categoryPrompt} onChange={e=>setCategoryPrompt(e.target.value)} placeholder="例如：偏爱的店铺、品牌、明星周边或商品类型" /></label>
+        <button type="button" onClick={saveCustomCategory} disabled={!categoryName.trim()} style={{ width: "100%", padding: "8px 12px", fontSize: 12, minHeight: 34, border: 0, borderRadius: 10, color: "#fff", background: "#ff6b00" }}>保存分类</button>
+        {editingCategoryId && <button type="button" onClick={() => deleteCustomCategory(editingCategoryId)} style={{ width: "100%", padding: "8px 12px", fontSize: 12, minHeight: 34, border: 0, background: "transparent", color: "#dc2626", marginTop: 6 }}>删除这个分类（保留商品）</button>}
       </div></div>}
 
       {regionEditorOpen && <div className="cp-shopping-translation-overlay" role="presentation" onClick={() => setRegionEditorOpen(false)} style={{ zIndex: 110 }}><div className="cp-shopping-translation-sheet" role="dialog" aria-modal="true" aria-label="管理购物地区与币种" onClick={event => event.stopPropagation()} style={{ maxHeight: "78vh", overflowY: "auto" }}>

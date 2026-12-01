@@ -6178,3 +6178,11 @@
 :root input[type="checkbox"]:not([role="switch"]):not(.switch-input):not(.sr-only):not(.peer):not(.opacity-0):not([hidden]):not([class*="toggle" i]):not([class*="switch" i]):disabled {
   cursor:not-allowed;opacity:.45;
 }
+
+/* Readable local palette for diagnostic panels. */
+.pv-panel,.error-diagnostics-popover{--c-card:#fff;--c-text:#111;--c-text-title:#111;--c-text-secondary:#444;--c-input-bg:#fff;--c-input-border:#ccc;background:#fff!important;color:#111!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;color-scheme:light;}
+:is(.pv-panel,.error-diagnostics-popover) :is(input,select,textarea,.pv-msg,.pv-msg-header,.pv-msg-body,.quick-action-section,.quick-action-option,.error-diagnostics-technical){background:#fff!important;color:#111!important;backdrop-filter:none!important;-webkit-backdrop-filter:none!important;}
+:is(.pv-panel,.error-diagnostics-popover) :is(p,small,label,.pv-toolbar-meta,.pv-msg-depth,.pv-msg-badge,.pv-msg-role,.pv-toggle,.pv-select,.quick-action-header,.quick-action-title){color:#333!important;opacity:1;}
+:is(.pv-panel,.error-diagnostics-popover) button{color:#111;background:#f2f2f2;}
+.pv-panel .pv-btn-primary{background:#222!important;color:#fff!important;}
+.pv-panel .pv-msg-body{font-size:calc(12px * var(--app-text-scale,1));line-height:1.65;overflow-wrap:anywhere;}
