@@ -167,7 +167,7 @@ async function resolveCharacterGeneration(characterId: string, community: Wevers
     userIdentity,
     appId: "weverse",
     appTags: ["weverse", "public-community", ...(historical ? ["historical"] : [])],
-    longTermMemories: formatLongTermMemories(memories),
+    longTermMemories: formatLongTermMemories(memories), memoryRecallEntries: memories,
     coreMemories: formatCoreMemories(coreMemories),
     scheduleSummary,
     worldBookActivationContext: activationContext,

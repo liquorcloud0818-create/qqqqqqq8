@@ -50,6 +50,8 @@ export type ThemeProfile = {
   fontFamily: string;
   // 手机外观
   hideTopBar: boolean;
+  showDesktopRecents?: boolean;
+  desktopHomeBarLift?: number;
   desktopGrid?: DesktopGridConfig;
   // 移动端：手机画面整体上移的像素数，用于裁掉顶部状态栏占位、把底部栏顶回可视区。
   // 0 = 不上移（iOS 等能全屏的浏览器保持 0）；安卓按真实状态栏高度调到刚好铺满。
@@ -181,6 +183,8 @@ export const DEFAULT_THEME_PROFILE: ThemeProfile = {
   fontAssetId: null,
   fontFamily: DEFAULT_FONT_FAMILY,
   hideTopBar: true,
+  showDesktopRecents: false,
+  desktopHomeBarLift: 0,
   desktopGrid: { rows: 6, cols: 4, hideLabels: false },
   statusBarDropPx: 0,
   cssOverrides: {},
@@ -330,6 +334,8 @@ export function normalizeThemeProfile(raw: unknown): ThemeProfile {
 
   // ── Display ──
   base.hideTopBar = typeof source.hideTopBar === "boolean" ? source.hideTopBar : base.hideTopBar;
+  base.showDesktopRecents = source.showDesktopRecents === true;
+  base.desktopHomeBarLift = typeof source.desktopHomeBarLift === 'number' && Number.isFinite(source.desktopHomeBarLift) ? Math.max(0,Math.min(40,source.desktopHomeBarLift)) : 0;
   base.statusBarDropPx = typeof source.statusBarDropPx === "number" && isFinite(source.statusBarDropPx as number)
     ? Math.min(120, Math.max(0, Math.round(source.statusBarDropPx as number))) : 0;
 

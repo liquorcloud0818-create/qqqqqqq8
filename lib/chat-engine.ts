@@ -409,6 +409,7 @@ type ChatPromptBuildOptions = {
     appTags?: string[];
     attachedImages?: string[];
     excludeOfflineSessionId?: string;
+    excludeRecentEntryIds?: string[];
     promptProfile?: CustomAppPromptProfile;
     extraWorldBookIds?: string[];
     worldBookActivationContext?: string;
@@ -2011,6 +2012,7 @@ export async function buildChatPromptMessages(
         includeDirectChatEntries: isOfflineMode,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
+        excludeEntryIds: options?.excludeRecentEntryIds,
         promptTimestampOptions,
     });
     const promptHistory = applyVisionImagePromptLimit(
@@ -2077,6 +2079,7 @@ export async function buildChatPromptMessages(
         currentSchedule,
         coreMemories,
         longTermMemories,
+        memoryRecallEntries: memResults || [],
         worldBookActivationContext: options?.worldBookActivationContext || wbActivationContext,
         activateAllWorldBooks: options?.activateAllWorldBooks,
         recentBlocks,

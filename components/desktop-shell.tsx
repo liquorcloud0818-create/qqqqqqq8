@@ -154,6 +154,7 @@ import {
   ensureNativeQuestionBoxIcon,
   ensureNativeWorldlineIcon,
   ensureNativeNovelIcon,
+  ensureNativeNetflixIcon,
 } from "@/lib/desktop-layout-storage";
 import { reflowDesktopGrid } from "@/lib/desktop-grid-layout";
 import { WidgetRenderer } from "@/components/widgets/widget-renderer";
@@ -175,6 +176,9 @@ import { installChatSoundListener, playChatSoundOnce, setMiniChatSoundSessionId,
 import { setMascotContext } from "@/lib/mascot-context";
 import { DESKTOP_WIDGETS_CHANGED_EVENT } from "@/lib/mascot-events";
 import { BrowserApp } from "@/components/browser/browser-app";
+import { NetflixApp } from "./netflix/netflix-app";
+import { NetflixPauseBubble } from "./netflix/netflix-pause-bubble";
+import {captureRecentPreview,DesktopRecents,DesktopHomeBar,type RecentApp,type RecentPreview} from "./desktop-recents";
 import { sendBrowserNotification } from "@/lib/browser-notification";
 import type { ChatSharePayload } from "@/lib/chat-share";
 import { completePendingMcpOAuthCallback } from "@/lib/tool-executor";
@@ -1115,7 +1119,38 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
   const [glassPaintPass, setGlassPaintPass] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const reverseVisitState=useReverseVisit();
-  const [activeApp, setActiveApp] = useState<DesktopIconId | null>(null);
+  const [activeApp, setActiveAppState] = useState<DesktopIconId | null>(null);
+  const [recentApps,setRecentApps]=useState<RecentApp[]>([]);
+  const [showRecents,setShowRecents]=useState(false);
+  const currentRecentApp=useRef<DesktopIconId|null>(null);
+  const recentDesktopPreview=useRef<RecentPreview|undefined>(undefined);
+  const setActiveApp=useCallback((value:DesktopIconId|null|((previous:DesktopIconId|null)=>DesktopIconId|null))=>{
+    const previous=currentRecentApp.current;
+    const next=typeof value==="function"?value(previous):value;
+    if(previous===next)return;
+    if(!previous&&next&&shellRef.current?.dataset.recentsEnabled==="true")
+      recentDesktopPreview.current=captureRecentPreview(shellRef.current,true);
+    if(previous&&!isFolderIconId(previous)&&shellRef.current?.dataset.recentsEnabled==="true"&&!shellRef.current.querySelector(".desktop-recents")){
+      const root=shellRef.current;
+      const preview=root?captureRecentPreview(root):undefined;
+      const saved:RecentApp={id:previous,preview};
+      setRecentApps(items=>[saved,...items.filter(item=>item.id!==previous)].slice(0,5));
+    }
+    currentRecentApp.current=next;
+    setShowRecents(false);
+    setActiveAppState(next);
+  },[]);
+  const openRecents=useCallback(()=>{
+    const root=shellRef.current;
+    if(!root||root.dataset.recentsEnabled!=="true")return;
+    const current=currentRecentApp.current;
+    if(current&&!isFolderIconId(current)){
+      const saved:RecentApp={id:current,preview:captureRecentPreview(root)};
+      setRecentApps(items=>[saved,...items.filter(item=>item.id!==current)].slice(0,5));
+    }else recentDesktopPreview.current=captureRecentPreview(root,true);
+    setShowRecents(true);
+  },[]);
+  useAppBack(()=>setShowRecents(false),()=>showRecents,100);
   useEffect(()=>{let cancelled=false,navRevision=0;const timers:ReturnType<typeof setTimeout>[]=[];const fn=(event:Event)=>{const d=(event as CustomEvent).detail||{};if(d.scroll){const root=document.querySelector('[data-active-app]');const targets=Array.from(root?.querySelectorAll<HTMLElement>('*')||[]).filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&['auto','scroll'].includes(getComputedStyle(e).overflowY));const target=targets.sort((a,b)=>b.clientHeight-a.clientHeight)[0];target?.scrollBy({top:d.scroll*target.clientHeight*.65,behavior:'smooth'});return;}
     if(!d.app)return;const revision=++navRevision;const app=d.app as DesktopIconId;const keys=Object.keys(layoutRef.current);let folderId:string|undefined;let pageIndex=keys.findIndex(key=>(layoutRef.current[key as keyof DesktopLayout]||[]).some(tile=>tile.id===app));
     if(pageIndex<0){folderId=Object.keys(foldersRef.current).find(id=>foldersRef.current[id].icons.includes(app));if(folderId)pageIndex=keys.findIndex(key=>(layoutRef.current[key as keyof DesktopLayout]||[]).some(tile=>tile.id===folderId));}
@@ -1128,6 +1163,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
 
   useAppBack(()=>{if(openFolderId)setOpenFolderId(null);else setActiveApp(null);},()=>!!activeApp||!!openFolderId,1);
   const notificationMusic = useMusicControlsOptional();
+  const [netflixVisited,setNetflixVisited]=useState(false);
+  useEffect(()=>{if(activeApp==="netflix")setNetflixVisited(true);},[activeApp]);
   const [chatVisited,setChatVisited]=useState(false),[wvsVisited,setWvsVisited]=useState(false);
   useEffect(()=>{if(activeApp==='chat')setChatVisited(true);if(activeApp==='weverse')setWvsVisited(true);window.dispatchEvent(new CustomEvent('rabbit-app-visibility',{detail:activeApp}));},[activeApp]);
   const [chatLiveToOpen, setChatLiveToOpen] = useState<string | null>(null);
@@ -1372,6 +1409,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
   );
   const [savedTheme, setSavedTheme] = useState<ThemeProfile>(() => initialThemeProfile ?? readInitialThemeProfile());
   const [draftTheme, setDraftTheme] = useState<ThemeProfile>(() => initialThemeProfile ?? readInitialThemeProfile());
+  useEffect(()=>{if(draftTheme.showDesktopRecents!==true){setShowRecents(false);setRecentApps([]);}},[draftTheme.showDesktopRecents]);
   useEffect(() => {
     activeAppRef.current = activeApp;
   }, [activeApp]);
@@ -1735,6 +1773,14 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
   const phoneThemeStyle = useMemo<CSSProperties>(() => {
     return {} as CSSProperties;
   }, []);
+  useEffect(()=>{
+    if(activeApp||showRecents||!desktopReady||draftTheme.showDesktopRecents!==true)return;
+    const frame=requestAnimationFrame(()=>{
+      const root=shellRef.current;
+      if(root&&!currentRecentApp.current)recentDesktopPreview.current=captureRecentPreview(root,true);
+    });
+    return()=>cancelAnimationFrame(frame);
+  },[activeApp,showRecents,desktopReady,draftTheme,themeAssets,layout,dock,currentPageIndex]);
   const wallpaperStyle = useMemo<CSSProperties>(() => {
     if (!wallpaperDataUrl) {
       return { backgroundColor: "#ffffff" };
@@ -1790,7 +1836,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
           setFolders(sane.folders);
           const withWorldlineBase = ensureNativeWorldlineIcon(withQuestionBox.layout, hydratedWidgets, hydratedDock, sane.folders);
           const withNovel = ensureNativeNovelIcon(withWorldlineBase.layout, hydratedWidgets, hydratedDock, sane.folders);
-          const withWorldline = {layout:withNovel.layout,changed:withWorldlineBase.changed||withNovel.changed};
+          const withNetflix = ensureNativeNetflixIcon(withNovel.layout, hydratedWidgets, hydratedDock, sane.folders);
+          const withWorldline = {layout:withNetflix.layout,changed:withWorldlineBase.changed||withNovel.changed||withNetflix.changed};
           setLayout(withWorldline.layout);
           if (sane.changed || withSms.changed || withTwitter.changed || withPhone.changed || withTheqoo.changed || withQuestionBox.changed || withWorldline.changed) {
             writeDesktopFolders(sane.folders);
@@ -1817,7 +1864,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
           const withQuestionBox = ensureNativeQuestionBoxIcon(withTheqoo.layout, hydratedWidgets, hydratedDock, hydratedFolders);
           const withWorldlineBase = ensureNativeWorldlineIcon(withQuestionBox.layout, hydratedWidgets, hydratedDock, hydratedFolders);
           const withNovel = ensureNativeNovelIcon(withWorldlineBase.layout, hydratedWidgets, hydratedDock, hydratedFolders);
-          const withWorldline = {layout:withNovel.layout,changed:withWorldlineBase.changed||withNovel.changed};
+          const withNetflix = ensureNativeNetflixIcon(withNovel.layout, hydratedWidgets, hydratedDock, hydratedFolders);
+          const withWorldline = {layout:withNetflix.layout,changed:withWorldlineBase.changed||withNovel.changed||withNetflix.changed};
           setLayout(withWorldline.layout);
           kvSet(ICON_LAYOUT_STORAGE_KEY, JSON.stringify(withWorldline.layout));
           kvRemove(ICON_LAYOUT_STORAGE_KEY_V1);
@@ -2540,7 +2588,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
     const builtinIconId = iconId as IconId;
     const meta = ICONS[builtinIconId];
     if (builtinIconId === "resources") setResourcesInitialPage("main");
-    if (builtinIconId === "chat") setChatInitSessionId(null);
+    if (builtinIconId === "chat" && !recentApps.some(item=>item.id==="chat")) setChatInitSessionId(null);
     setActiveApp(builtinIconId);
   }
 
@@ -4339,6 +4387,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
       return <StoryApp onClose={() => setActiveApp(null)} />;
     }
 
+    if (activeApp === "netflix") return null;
     if (activeApp === "browser") return <BrowserApp onClose={() => setActiveApp(null)} />;
 
     if (activeApp === "reading") {
@@ -4412,6 +4461,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
               className={activeApp ? "phone-shell app-open-shell" : "phone-shell"}
               data-ui="phone-screen"
               data-active-app={activeApp || ""}
+              data-recents-enabled={draftTheme.showDesktopRecents===true?"true":"false"}
               data-app={activeApp || ""}
               data-shadows={Number(draftTheme.cssOverrides["--desktop-global-shadow"] ?? (draftTheme.enableGlobalShadows ? "0.5" : "0")) > 0 ? "on" : "off"}
               data-icon-effect={iconEffect}
@@ -4740,6 +4790,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
               {musicCustomCss && <style dangerouslySetInnerHTML={{ __html: musicCustomCss }} />}
 
               {(draftTheme.hideTopBar||draftTheme.cssOverrides["--status-island-visibility"]==="hidden")&&(activePhoneCall||activeChatCall)&&<button className="floating-call-status" onClick={()=>{if(activePhoneCall)setActiveApp('phone');else if(activeChatCall)openChatSessionFromNotice(activeChatCall.sessionId);}}>☎ {activePhoneCall?"电话通话中":"Chat 通话中"} · 点击返回</button>}
+              <NetflixPauseBubble visible={activeApp!=="netflix"} onOpen={()=>setActiveApp("netflix")}/>
               <LiveBackgroundWindows onOpen={(app,id)=>{setActiveApp(app);window.setTimeout(()=>window.dispatchEvent(new CustomEvent("wvs-open-live",{detail:id})),60);}}/>
               {/* Music overlays are isolated so playback progress does not rerender the desktop shell. */}
               <MusicShellOverlays
@@ -5010,7 +5061,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
                   </>
                 ) : (
                   <>
-                    <section className="phone-app-pane" style={activeApp === "chat" || activeApp === "weverse" || activeApp === "dwelling" || activeApp === "xiaohongshu" || activeApp === "shopping" || activeApp === "theqoo" || activeApp === toCustomAppIconId("theqoo.float.forum") ? { display: "none" } : undefined}>
+                    <section className="phone-app-pane" style={activeApp === "chat" || activeApp === "weverse" || activeApp === "netflix" || activeApp === "dwelling" || activeApp === "xiaohongshu" || activeApp === "shopping" || activeApp === "theqoo" || activeApp === toCustomAppIconId("theqoo.float.forum") ? { display: "none" } : undefined}>
                       {renderAppBody()}
                     </section>
                     {/* DwellingApp stays mounted while generating — auto-unmounts when idle */}
@@ -5026,6 +5077,7 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
                   </>
                 )}
                 {(chatVisited||activeApp==="chat")&&<section className="phone-app-pane" style={activeApp!=="chat"?{display:"none"}:undefined}><PhoneChatApp onClose={()=>{setActiveApp(null);setActiveChatSession(null);setChatInitSessionId(null);}} initialSessionId={chatInitSessionId} onSessionChange={setActiveChatSession}/></section>}
+                {(netflixVisited||activeApp==="netflix")&&<section className="phone-app-pane" style={activeApp!=="netflix"?{display:"none"}:undefined}><NetflixApp visible={activeApp==="netflix"} onClose={()=>setActiveApp(null)}/></section>}
                 {(wvsVisited||activeApp==="weverse")&&<section className="phone-app-pane" style={activeApp!=="weverse"?{display:"none"}:undefined}><WeverseApp visible={activeApp==="weverse"} onClose={()=>setActiveApp(null)} onNotice={setNotice}/></section>}
                 {xiaohongshuMounted && (
                   <section className="phone-app-pane" style={activeApp !== "xiaohongshu" ? { display: "none" } : undefined}>
@@ -5175,6 +5227,8 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets, initialL
                   })}
                 </footer>
               ) : null}
+              {draftTheme.showDesktopRecents===true&&!editMode&&<DesktopHomeBar lift={draftTheme.desktopHomeBarLift??0} onHome={()=>{setShowRecents(false);setActiveApp(null);}} onRecents={openRecents}/>}
+              {showRecents&&draftTheme.showDesktopRecents===true&&<DesktopRecents openingAppId={activeApp??undefined} background={recentDesktopPreview.current} backgroundStyle={wallpaperStyle} apps={recentApps.filter(item=>!!getDesktopIconMeta(item.id as DesktopIconId))} label={id=>getDesktopIconMeta(id as DesktopIconId)?.label||id} renderIcon={id=>{const iconId=id as DesktopIconId;const icon=getDesktopIconMeta(iconId);if(!icon)return null;const skin=activeIconSkins[iconId];const url=(skin?themeAssets[skin]:null)||(icon.customApp&&customAppIconStyles[icon.customApp.id]!=="global"?icon.customApp.iconDataUrl:null);return <span className="recent-icon icon-glyph-box" style={{"--icon-tone":icon.tone} as CSSProperties}>{url?<span className="icon-skin-layer" style={{backgroundImage:`url("${url}")`}}/>:icon.customApp?<CustomAppGlyph seed={icon.label} className="icon-glyph"/>:<IconGlyph id={iconId as IconId} className="icon-glyph"/>}</span>;}} onClose={()=>setShowRecents(false)} onClear={()=>{setRecentApps([]);setShowRecents(false);}} onRemove={id=>setRecentApps(items=>items.filter(item=>item.id!==id))} onOpen={item=>{setShowRecents(false);const id=item.id as DesktopIconId;if(customAppIdFromIconId(id))openApp(id);else setActiveApp(id);}}/>}
               <DebugPromptPanel />
               <QuickActionFloat />
               <ErrorDiagnosticsFloat />

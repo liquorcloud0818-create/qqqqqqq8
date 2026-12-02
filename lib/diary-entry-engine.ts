@@ -84,7 +84,7 @@ async function resolveDiaryEntryGeneration(
     userIdentity,
     appId: "diary",
     appTags: ["diary", "entries"],
-    longTermMemories: formatLongTermMemories(memories),
+    longTermMemories: formatLongTermMemories(memories), memoryRecallEntries: memories,
     coreMemories: formatCoreMemories(coreMemories),
     worldBookActivationContext: prepared.wbActivationContext,
     recentBlocks: prepared.recentBlocks,

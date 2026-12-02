@@ -284,7 +284,8 @@ function scheduleGroupMemorySummarization(
 ): void {
     const lastMessage = history[history.length - 1];
     const userEventCount = lastMessage?.role === "user" ? 1 : 0;
-    const totalNewEvents = userEventCount + replyCount;
+    const totalNewEvents = userEventCount + (replyCount > 0 ? 1 : 0);
+    if (loadMemoryConfig().shortTermAllowedSources?.group_chat === false) return;
     if (totalNewEvents <= 0) return;
 
     const uniqueParticipantIds = [...new Set(participantIds)];
@@ -316,6 +317,10 @@ export type GroupChatPromptBuildOptions = {
     activeCall?: ActiveGroupCall;
     /** One-time camera screenshot from an explicitly summoned group video call. */
     attachedImages?: string[];
+    onImagesPrepared?: (count:number) => void;
+    rawBindingAppId?: string;
+    excludeRecentEntryIds?: string[];
+    rawInstruction?: string;
 };
 
 async function buildGroupChatPromptMessages(
@@ -328,7 +333,8 @@ async function buildGroupChatPromptMessages(
     const participantIds = session.participantIds || [];
 
     const bindings = loadBindingConfig();
-    const activeSlot = resolveBinding(bindings, undefined, "group_chat");
+    const bindingApp=options?.rawBindingAppId||"group_chat";
+    const activeSlot = resolveBinding(bindings, undefined, bindingApp);
 
     const apiConfigs = loadApiConfigs();
     const boundConfigId = options?.apiConfigId || activeSlot.apiConfigId;
@@ -349,7 +355,7 @@ async function buildGroupChatPromptMessages(
         ? []
         : (activeSlot.regexIds || []).map(id => allRegexes.find(r => r.id === id)).filter(Boolean) as typeof allRegexes;
 
-    const userIdentity = resolveUserIdentity(undefined, "group_chat");
+    const userIdentity = resolveUserIdentity(undefined, bindingApp);
     const userName = userIdentity?.name ?? "用户";
     const baseAppTags = options?.appTags ?? ["group_chat", "text"];
     // 围观群：追加 spectator tag 激活围观语境条目（tags 子集过滤，老条目不受影响）。
@@ -371,7 +377,7 @@ async function buildGroupChatPromptMessages(
         memberTimeContexts[charId] = memberTimeContext;
         const scheduleSummary = buildCalendarScheduleMarker("character", charId, getWeekStartIso(now));
         const currentSchedule = getCurrentCalendarScheduleForPrompt("character", charId, now);
-        const charSlot = resolveBinding(bindings, charId, "group_chat");
+        const charSlot = resolveBinding(bindings, charId, bindingApp);
         const worldBooks = promptProfile?.enableWorldBooks === false
             ? []
             : (charSlot.worldBookIds || []).map(id => allWorldBooks.find(w => w.id === id)).filter(Boolean) as typeof allWorldBooks;
@@ -379,9 +385,11 @@ async function buildGroupChatPromptMessages(
             userName,
             excludeGroupSessionId: isOfflineMode ? undefined : session.id,
             excludeOfflineSessionId: options?.excludeOfflineSessionId,
+            excludeEntryIds: options?.excludeRecentEntryIds,
             promptTimestampOptions: getPromptTimestampOptionsForTimeContext(memberTimeContext),
         });
         let coreMemories = "", longTermMemories = "";
+        let memoryRecallEntries: import("./memory-types").MemoryEntry[] = [];
         try {
             const [coreResults, results] = await Promise.all([
                 retrieveCoreMemoriesForPrompt(charId, memConfig),
@@ -389,6 +397,7 @@ async function buildGroupChatPromptMessages(
             ]);
             coreMemories = formatCoreMemories(coreResults);
             longTermMemories = formatLongTermMemories(results);
+            memoryRecallEntries = results;
         } catch { /* ignore */ }
         return {
             character,
@@ -397,6 +406,7 @@ async function buildGroupChatPromptMessages(
             currentSchedule,
             coreMemories,
             longTermMemories,
+            memoryRecallEntries,
             currentStateValues: getLatestCharacterStateValues(charId),
         };
     });
@@ -427,6 +437,7 @@ async function buildGroupChatPromptMessages(
         userName,
         excludeGroupSessionId: isOfflineMode ? undefined : session.id,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
+            excludeEntryIds: options?.excludeRecentEntryIds,
         includeNativeToolHistory: usesNativeActions,
         promptTimestampOptions: groupPromptTimestampOptions,
     });
@@ -1211,8 +1222,15 @@ export async function generateGroupRawCompletion(
             disableTools: true,
             promptProfile: options?.promptProfile,
             apiConfigId: options?.apiConfigId,
+            rawBindingAppId:options?.rawBindingAppId,
+            excludeRecentEntryIds:options?.excludeRecentEntryIds,
         },
     );
+    if(options?.rawInstruction)llmMessages.push({role:"system",content:options.rawInstruction});
+    const attachedImages=config.enableImageRecognition===true?(options?.attachedImages||[]).filter(url=>/^data:image\//.test(url)):[];
+    if(attachedImages.length)llmMessages.push({role:"user",content:[{type:"text",text:"仅供本轮观影回应的实际截图，按采样顺序。"},...attachedImages.map(url=>({type:"image_url" as const,image_url:{url,detail:options?.appId==='netflix'?"high" as const:"low" as const}}))]});
+    else if(options?.attachedImages?.length&&config.enableImageRecognition!==true)llmMessages.push({role:"system",content:"本次模型未启用图片识别，未收到截图，不得声称看见影片画面。"});
+    options?.onImagesPrepared?.(attachedImages.length);
     const rawOutput = await sendLLMRequest(config, preset, llmMessages, regexes, {
         characterName: `群聊:${session.groupName || "群聊"}`,
     }, {

@@ -173,7 +173,7 @@ export function BindingManager() {
     const getAppLabel = (appId: string): string => {
         const customApp = getCustomAppByBindingId(appId);
         if (customApp) return customApp.name;
-        if (appId === "checkphone_browser") return "反查手机浏览器";
+        if (appId === "checkphone_browser") return "查手机浏览器";
         const icon = (Object.keys(ICONS) as IconId[]).find(key => (key === "mapmode" ? "adventure" : key) === appId);
         return icon ? ICONS[icon].label : (CONTENT_APP_LABELS[appId as ContentAppId] ?? appId);
     };
@@ -398,6 +398,7 @@ export function BindingManager() {
             mergeSlotInto(inherited, config.appDefaults?.[selectedAppId]);
         }
         if (!browserScope) mergeSlotInto(inherited, binding.defaults);
+        if (selectedAppId === "checkphone" && config.appDefaults?.checkphone?.worldBookIds?.length) inherited.worldBookIds = [...config.appDefaults.checkphone.worldBookIds];
         return inherited;
     };
 
@@ -469,7 +470,7 @@ export function BindingManager() {
                 const id = desktopBindingIds[iconId] ?? iconId;
                 return {
                     id,
-                    label: ICONS[iconId].label,
+                    label: iconId === "checkphone" ? "查手机（不含浏览器）" : ICONS[iconId].label,
                     iconId,
                     iconDataUrl: null as string | null,
                     color: ICONS[iconId].tone.startsWith("var(") ? "#74848a" : ICONS[iconId].tone,
@@ -478,7 +479,7 @@ export function BindingManager() {
         // The orange Browser inside Check Phone is an independent app binding, not the Chat/checkphone default.
         {
             id: "checkphone_browser",
-            label: "反查手机浏览器",
+            label: "查手机浏览器",
             iconId: "browser" as IconId,
             iconDataUrl: null as string | null,
             color: "#74848a",

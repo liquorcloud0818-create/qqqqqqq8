@@ -79,7 +79,7 @@ async function buildDwellingMessages(
         appTags,
         scheduleSummary: buildCalendarScheduleMarker("character", characterId, getWeekStartIso(new Date())),
         coreMemories: coreMemories ? formatCoreMemories(coreMemories) : "",
-        longTermMemories: memories ? formatLongTermMemories(memories) : "",
+        longTermMemories: memories ? formatLongTermMemories(memories) : "", memoryRecallEntries: memories || [],
         worldBookActivationContext: wbActivationContext,
         recentBlocks,
         unifiedRecentItems,
