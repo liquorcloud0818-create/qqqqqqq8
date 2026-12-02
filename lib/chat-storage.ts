@@ -1,3 +1,4 @@
+import { splitBilingualText } from "./bilingual-text";
 import { autoArchiveEndedCall } from './chat-call-archives';
 import { withoutFaceActionQuote } from './chat-face-to-face';
 import { chatGiftSourceLabel } from './chat-gift-label';
@@ -2516,6 +2517,68 @@ export function replaceMessageWithParts(
     return getSortedSessionMessages(original.sessionId).filter(msg => newIds.has(msg.id));
 }
 
+// Reuse a saved voice only when its actual spoken original and speaker still match.
+function makeEditedVoiceReuse(previous: ChatMessage[]) {
+    const used = new Set<string>();
+    return (part: Pick<ChatMessage, "content" | "mediaType" | "mediaData" | "senderCharacterId">): Partial<ChatMessage> => {
+        if (part.mediaType !== "audio") return {};
+        const label = part.mediaData?.label || part.content;
+        const speech = splitBilingualText(label)?.original || label;
+        const old = previous.find(row => row.mediaType === "audio" && !!row.mediaUrl && !used.has(row.id)
+            && row.senderCharacterId === part.senderCharacterId
+            && (splitBilingualText(row.mediaData?.label || row.content)?.original || row.mediaData?.label || row.content) === speech
+            && (!row.mediaData?.synthesizedFromText || row.mediaData.synthesizedFromText === speech));
+        if (!old) return {};
+        used.add(old.id);
+        return { mediaUrl: old.mediaUrl, mediaData: { ...part.mediaData, synthesizedFromText: speech,
+            voiceDuration: old.mediaData?.voiceDuration, voiceTextExpanded: old.mediaData?.voiceTextExpanded } };
+    };
+}
+
+/** Update only the selected bilingual message and its corresponding editable source.
+ * Reject ambiguous repeated text rather than replacing another bubble.
+ */
+export function updateChatMessageTranslation(messageId: string, expected: string, translated: string): ChatMessage[] {
+    const target = _messagesCache.find(m => m.id === messageId);
+    if (!target || target.isRetracted) throw new Error("消息已不存在");
+    const current = target.mediaType === "audio" ? target.mediaData?.label || target.content : target.content;
+    if (current !== expected) throw new Error("消息已修改，请重新翻译");
+    const original = splitBilingualText(current)?.original || current;
+    const next = original + " | " + translated;
+    const replaceSource = (source: string | undefined) => {
+        if (!source) return source;
+        const at = source.indexOf(current);
+        if (at < 0 || source.indexOf(current, at + current.length) >= 0)
+            throw new Error("无法唯一定位原始回复，请使用编辑回复修改译文");
+        return source.slice(0, at) + next + source.slice(at + current.length);
+    };
+    const raw = replaceSource(target.rawResponseText);
+    const round = replaceSource(target.editableResponseText);
+    const changed: ChatMessage[] = [];
+    for (const row of _messagesCache) {
+        if (row.sessionId !== target.sessionId) continue;
+        let updated = row;
+        if (target.responseBatchId && row.responseBatchId === target.responseBatchId && row.rawResponseText === target.rawResponseText && raw !== row.rawResponseText)
+            updated = {...updated, rawResponseText: raw};
+        if (target.responseRoundId && row.responseRoundId === target.responseRoundId && row.editableResponseText === target.editableResponseText && round !== row.editableResponseText)
+            updated = {...updated, editableResponseText: round};
+        if (row.id === target.id) updated = target.mediaType === "audio"
+            ? {...updated, mediaData: {...updated.mediaData, label: next}}
+            : {...updated, content: next};
+        if (updated !== row) changed.push(updated);
+    }
+    const byId = new Map(changed.map(row => [row.id,row]));
+    _messagesCache = _messagesCache.map(row => byId.get(row.id) || row);
+    dbPutMessages(changed);
+    const sessions = loadChatSessions();
+    const session = sessions.find(row => row.id === target.sessionId);
+    if (session?.lastMessageId === target.id) {
+        session.lastMessagePreview = getChatMessagePreview(byId.get(target.id)!);
+        saveChatSessions(sessions);
+    }
+    return changed;
+}
+
 export function replaceResponseBatchWithParts(
     sessionId: string,
     responseBatchId: string,
@@ -2554,6 +2617,7 @@ export function replaceResponseBatchWithParts(
     dbDeleteMessagesByIds(deletedIds);
 
     const baseTime = new Date(firstMessage.createdAt).getTime();
+    const reuseEditedVoice = makeEditedVoiceReuse(batchMessages);
     const visibleMessages: ChatMessage[] = parts.map((part, index) => ({
         id: createMessageId(),
         sessionId,
@@ -2564,6 +2628,7 @@ export function replaceResponseBatchWithParts(
         mediaType: part.mediaType,
         origin: firstMessage.origin,
         mediaData: part.mediaData,
+        ...reuseEditedVoice({ ...part, senderCharacterId: firstMessage.senderCharacterId }),
         status: firstMessage.status,
         createdAt: new Date(baseTime + index).toISOString(),
         order: baseOrder + index * 0.001,
@@ -2684,6 +2749,7 @@ export function replaceGroupResponseRound(
     dbDeleteMessagesByIds(deletedIds);
 
     const baseTime = new Date(firstMessage.createdAt).getTime();
+    const reuseEditedVoice = makeEditedVoiceReuse(roundMessages);
     const newMessages: ChatMessage[] = messages.map((msg, index) => ({
         id: createMessageId(),
         sessionId,
@@ -2694,6 +2760,7 @@ export function replaceGroupResponseRound(
         mediaType: msg.mediaType,
         origin: firstMessage.origin,
         mediaData: msg.mediaData,
+        ...reuseEditedVoice(msg),
         status: firstMessage.status,
         createdAt: new Date(baseTime + index).toISOString(),
         order: baseOrder + index * 0.001,

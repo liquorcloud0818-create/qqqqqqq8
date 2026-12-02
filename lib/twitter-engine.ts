@@ -70,7 +70,7 @@ export async function generateTwitterText(input: {
   const prompt = assemblePromptPayload({
     character, history: [], preset, worldBooks, regexes,
     userIdentity: identity, appId: "twitter", appTags: ["twitter", input.kind],
-    longTermMemories: formatLongTermMemories(longMemories),
+    longTermMemories: formatLongTermMemories(longMemories), memoryRecallEntries: longMemories,
     coreMemories: formatCoreMemories(coreMemories),
     worldBookActivationContext: context?.wbActivationContext ?? "",
     recentBlocks: context?.recentBlocks ?? [],
