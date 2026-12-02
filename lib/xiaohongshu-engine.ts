@@ -1095,7 +1095,7 @@ async function resolveCharacterAssemblerInput(
     userIdentity,
     appId: "xiaohongshu",
     appTags,
-    longTermMemories: formatLongTermMemories(memories),
+    longTermMemories: formatLongTermMemories(memories), memoryRecallEntries: memories,
     coreMemories: formatCoreMemories(coreMemories),
     worldBookActivationContext: prepared.wbActivationContext,
     recentBlocks: prepared.recentBlocks,

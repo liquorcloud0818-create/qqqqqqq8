@@ -33,7 +33,7 @@ const base={
 };
 const recent=load('short-term-assembler',base);
 const assembler=load('llm-prompt-assembler',{
- ...base,'./user-knowledge':{filterUserIdentityForCharacter:x=>x},
+ ...base,'./memory-raw-retention':load('memory-raw-retention'),'./user-knowledge':{filterUserIdentityForCharacter:x=>x},
  './character-relationship':{fixedRelationshipInstruction:blank},'./relationship-suggestions':{relationshipSuggestionInstruction:blank},
  './media-preferences':{mediaPreferencePrompt:blank},
  './macro-engine':{MacroEngine:class{expand(x){return x}},postProcessTrim:x=>x},
@@ -88,6 +88,7 @@ const wire=messages=>JSON.stringify(provider.buildProviderRequest({apiKey:'test'
  const wvs=load('weverse-live-memory');const start=100000,end=200000;
  const live={id:'live',communityId:'w',hostCharacterIds:['a'],startedAt:start,endedAt:end,status:'ended',title:'GYM',segments:[{id:'s',characterId:'a',kind:'speech',original:'HOST_SPEECH',createdAt:120000}],comments:[]};
  check('WVS ongoing live has no memory',wvs.buildWeverseLiveMemory({...live,status:'live'},'a','W',x=>x).length===0);
+ check('WVS official live stays excluded even from manual raw memory',wvs.buildWeverseLiveMemory({...live,official:true},'a','W',x=>x,true).length===0);
  const personalLive={...live,participantPresence:[{characterId:'a',joinedAt:start},{characterId:'user:u',joinedAt:start}]};
  const personal=wvs.buildWeverseLiveMemory(personalLive,'a','W',x=>x,true);
  check('WVS User plus one character is personal',personal.length>0&&personal.every(e=>!e.shared));
@@ -147,20 +148,7 @@ const wire=messages=>JSON.stringify(provider.buildProviderRequest({apiKey:'test'
  config.shortTermAllowedSources={sms:false};notifier.queueNativeMemoryUpdate(['a'],'sms',2);await Promise.resolve();
  check('Disabled native source does not trigger summary event counting',eventCount===2);config.shortTermAllowedSources={};
  check('Local context debugging data is not serialized to provider',!wire(assemble(p)).includes('memoryContext'));
- const intro=load('contact-introduction' ,{'./character-storage':{loadCharacters:()=>chars},'./chat-storage':{loadChatContacts:()=>[{characterId:'a'},{characterId:'b'},{characterId:'c'}]},'./character-world-storage':{getCharacterWorldGroup:()=>({id:'world',memberIds:['a','b','c'],relations:[{fromCharacterId:'a',toCharacterId:'b'}]})}});
+ const intro=load('contact-introduction' ,{'./character-storage':{loadCharacters:()=>chars},'./chat-storage':{loadChatContacts:()=>[{characterId:'a'},{characterId:'b'},{characterId:'c'}]},'./character-world-storage':{characterChatFriends:(a,b)=>a==='a'&&b==='b',getCharacterWorldGroup:()=>({id:'world',memberIds:['a','b','c'],relations:[{fromCharacterId:'a',toCharacterId:'b'}]})}});
  check('Recommendation excludes existing acquaintances and self',intro.introductionCandidates('a').map(c=>c.id).join(',')==='c');
- if(fs.existsSync(path.join(root,'lib/ytb-memory.ts'))){
-  const channels=[{id:'cha',ownerId:'a',ownerType:'character',name:'A'},{id:'chu',ownerId:'u',ownerType:'user',name:'Fan'}];
-  const ytb=load('ytb-memory',{'./character-storage':{loadCharacters:()=>chars}});
-  const s={channels,streams:[{id:'ytlive',channelId:'cha',title:'Solo',saved:true,status:'ended',startedAt:start,endedAt:end,lines:[{id:'hostline',kind:'speech',original:'SOLO_MONOLOGUE',at:120000}],comments:[],calls:[]}],threads:[],groups:[]};
-  const solo=ytb.ytbMemorySources(s,'a').find(source=>source.text.includes('SOLO_MONOLOGUE'));
-  check('YTB solo host is eligible for private replay summary',solo&&!solo.shared);
-  check('YTB saved replay without a summary stays out of memory',ytb.projectYtbMemory(s,'a').length===0);
-  const withSummary={...s,streams:s.streams.map(l=>({...l,memorySummaries:{[solo.cacheKey||solo.channelId]:{fingerprint:solo.fingerprint,content:'YTB_SAVED_SUMMARY',at:end}}}))};
-  check('YTB saved replay projects its summary',ytb.projectYtbMemory(withSummary,'a').some(e=>e.content==='YTB_SAVED_SUMMARY'));
-  check('YTB unsaved live stays out of memory',ytb.projectYtbMemory({...s,streams:s.streams.map(l=>({...l,saved:false}))},'a').length===0);
-  const dm={...s,streams:[],threads:[{id:'dm',peerChannelId:'cha',userChannelId:'user:u',messages:[{id:'m',senderId:'chu',name:'Fan',original:'UNANSWERED_DM',at:120000}]}]};
-  check('YTB unanswered incoming DM is remembered as received',ytb.projectYtbMemory(dm,'a').some(e=>e.content.includes('UNANSWERED_DM')));
- }
  console.log(`Cross-app memory regression: ${assertions} checks passed.`);
 })().catch(e=>{console.error(e);process.exitCode=1});

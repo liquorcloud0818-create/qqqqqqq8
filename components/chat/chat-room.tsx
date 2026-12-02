@@ -111,6 +111,10 @@ import { approveMemoryWriteRequest } from "@/lib/tool-executor";
 import type { MemoryWriteRequest, ToolResult } from "@/lib/tool-executor";
 import { formatChatUiTime } from "@/lib/chat-time";
 import { splitBilingualText } from "@/lib/bilingual-text";
+import { ChatContextMenuSurface } from "./chat-context-menu-surface";
+import { translateContentTexts } from "@/lib/content-translation";
+import { isForeignOriginal } from "@/lib/bilingual-edit";
+import { updateChatMessageTranslation } from "@/lib/chat-storage";
 import { getSavedMomentsScreenName } from "@/lib/moments-profile";
 import { parseActionTags } from "@/lib/action-parser";
 import { kvGet, kvSet, kvRemove } from "@/lib/kv-db";
@@ -5256,16 +5260,42 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         return "displaySourceId" in msg && msg.displaySourceId ? msg.displaySourceId : msg.id;
     };
 
+    const translatingMessageIds = useRef(new Set<string>());
+    const retranslateChatMessage = async (id: string) => {
+        setActiveMessageId(null);
+        if (translatingMessageIds.current.has(id)) return;
+        const stored = loadChatMessages(session.id).find(row => row.id === id);
+        if (!stored || stored.isRetracted) return;
+        const raw = stored.mediaType === "audio" ? stored.mediaData?.label || stored.content : stored.content;
+        const original = splitBilingualText(raw)?.original || raw;
+        const speech = stored.mediaType === "audio" ? originalCallSpeech(original) : original;
+        if (!speech.trim()) return;
+        translatingMessageIds.current.add(id);
+        showChatToast("正在翻译…");
+        try {
+            const [translated] = await translateContentTexts([speech], session.isGroup ? "group_chat" : "chat", stored.senderCharacterId || (session.isGroup ? undefined : session.contactId));
+            if (!translated?.trim()) throw Error("翻译结果为空");
+            const changed = updateChatMessageTranslation(id, raw, translated);
+            const byId = new Map(changed.map(row => [row.id, row]));
+            setMessages(prev => prev.map(row => byId.get(row.id) || row));
+            showChatToast("翻译完成");
+        } catch (error) {
+            showChatToast(`翻译失败：${error instanceof Error ? error.message : "请重试"}`);
+        } finally { translatingMessageIds.current.delete(id); }
+    };
+
     /** Reusable context menu for user/assistant bubbles */
     const renderBubbleContextMenu = (m: ChatMessage, options?: { allowMultiSelect?: boolean }) => {
         const storedMessageId = getStoredActionMessageId(m);
+        const translationText = m.mediaType === "audio" ? m.mediaData?.label || m.content : m.content;
+        const bilingual = splitBilingualText(translationText);
+        const canTranslate = (!m.mediaType || m.mediaType === "audio") && !m.isRetracted && !!translationText.trim() && (!!bilingual || isForeignOriginal(translationText));
         const menu = (
-            <div
+            <ChatContextMenuSurface
                 onPointerDown={e => e.stopPropagation()}
                 ref={positionFloatingContextMenu}
                 style={getContextMenuInitialStyle()}
-                className="ctx-menu chat-floating-ctx-menu flex flex-col items-center gap-[6px] py-[4px] px-0"
-                data-role={m.role}>
+                dataRole={m.role} className={m.mediaType === "audio" ? "chat-voice-action-menu" : undefined}>
                 <div className="flex">
                     <button onClick={() => {
                         const text = m.content;
@@ -5287,22 +5317,23 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                         setActiveMessageId(null);
                     }} className="ctx-menu-btn">复制</button>
                     <button onClick={() => (m.role === "assistant" ? handleEditResponseStart(m) : handleEditMessageStart(m))} className="ctx-menu-btn">
-                        {m.role === "assistant" && (m.rawResponseText || m.editableResponseText) ? "编辑回复" : "编辑"}
+                        {m.role === "assistant" && (m.mediaType === "audio" || m.rawResponseText || m.editableResponseText) ? "编辑回复" : "编辑"}
                     </button>
                     {m.mediaType === "audio" && <button className="ctx-menu-btn" onClick={()=>{const text=originalCallSpeech(m.mediaData?.label || m.content);setFavoriteVoice({kind:"message",sourceKey:`${session.id}:${storedMessageId}`,text,characterId:m.senderCharacterId || session.contactId,role:m.role === "user"?"user":"assistant",getAudio:()=>existingVoiceBlob(m.mediaData?.synthesizedFromText && m.mediaData.synthesizedFromText!==text ? undefined : m.mediaUrl)});setActiveMessageId(null);}}>收藏语音</button>}
                     {m.role === "assistant" && m.mediaType === "audio" && <button className="ctx-menu-btn" onClick={async()=>{setActiveMessageId(null);const stored=loadChatMessages(session.id).find(row=>row.id===storedMessageId);if(!stored)return;showChatToast("正在重新合成…");try{await regenerateChatVoice(stored,stored.senderCharacterId||session.contactId);const latest=loadChatMessages(session.id).find(row=>row.id===storedMessageId);if(latest){setMessages(prev=>prev.map(row=>row.id===storedMessageId?latest:row));showChatToast(latest.mediaData?.label===stored.mediaData?.label?"重新合成成功":"文字已修改，请按需重新合成");}}catch(error){showChatToast(`重新合成失败：${error instanceof Error?error.message:"请重试"}`);}}}>重新合成</button>}
-                    {m.role === "assistant" && m.mediaType === "audio" && <button className="ctx-menu-btn" onClick={()=>{const stored=loadChatMessages(session.id).find(row=>row.id===storedMessageId);if(stored)handleEditMessageStart(stored);}}>编辑文字</button>}
                     {m.mediaType === "audio" && m.mediaData?.label && (
                         <button onClick={() => { const stored = loadChatMessages(session.id).find(row => row.id === storedMessageId); if (stored?.mediaType === "audio") { const mediaData = { ...stored.mediaData, voiceTextExpanded: !stored.mediaData?.voiceTextExpanded }; updateMessageMediaData(storedMessageId, mediaData); setMessages(prev => prev.map(row => row.id === storedMessageId ? { ...row, mediaData } : row)); } setActiveMessageId(null); }} className="ctx-menu-btn">转文字</button>
                     )}
+                    {canTranslate && <button className="ctx-menu-btn" onClick={() => void retranslateChatMessage(storedMessageId)}>{bilingual ? "重新翻译" : "翻译"}</button>}
                     {m.role === "user" && (
                         <button onClick={() => handleRetractMessage(storedMessageId)} className="ctx-menu-btn">撤回消息</button>
                     )}
-                    {m.role === "assistant" && (
+                    {m.role === "assistant" && m.mediaType !== "audio" && (
                         <button onClick={() => handleRetry(storedMessageId)} className="ctx-menu-btn">重回本段</button>
                     )}
                 </div>
                 <div className="flex">
+                    {m.role === "assistant" && m.mediaType === "audio" && <button onClick={() => handleRetry(storedMessageId)} className="ctx-menu-btn">重回本段</button>}
                     {canQuoteChatMessage(m) && <button onClick={() => { setQuotingMessage(m); setActiveMessageId(null); }} className="ctx-menu-btn">引用</button>}
                     {options?.allowMultiSelect !== false && (
                         <button onClick={() => startMultiSelectFromMessage(m)} className="ctx-menu-btn">多选</button>
@@ -5329,8 +5360,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                         </div>
                     );
                 })()}
-                <div data-menu-triangle className="ctx-menu-triangle absolute -top-[6px] w-0 h-0" />
-            </div>
+            </ChatContextMenuSurface>
         );
         return wrapperRef.current ? createPortal(menu, wrapperRef.current) : menu;
     };

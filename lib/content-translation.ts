@@ -31,7 +31,7 @@ export async function translateContentTexts(texts: string[], appId: string, char
   return output;
 }
 /** Only replaces existing bilingual fields. Descriptions, IDs, reasoning and Chinese-only content remain unchanged. */
-export async function translateGeneratedContent(raw: string, appId: string, characterId?: string, fallback?: ApiConfig, signal?: AbortSignal): Promise<string> {
+async function translateGeneratedContentStrict(raw: string, appId: string, characterId?: string, fallback?: ApiConfig, signal?: AbortSignal): Promise<string> {
   if (!["chat", "group_chat", "moments", "lysn", "reading", "interview_magazine", "sms", "phone"].includes(appId)) return raw;
   const slot = resolveBinding(loadBindingConfig(), characterId, appId);
   if (!slot.translationApiConfigId) return raw; // Existing double-language generation is the compatible fallback.
@@ -82,4 +82,14 @@ export async function translateGeneratedContent(raw: string, appId: string, char
   const translated = await translateContentTexts(assignments.map(item => item.original), appId, characterId, fallback, signal);
   assignments.forEach((item, index) => item.write(translated[index]));
   return lines.join("\n");
+}
+
+export async function translateGeneratedContent(raw: string, appId: string, characterId?: string, fallback?: ApiConfig, signal?: AbortSignal): Promise<string> {
+ try { return await translateGeneratedContentStrict(raw,appId,characterId,fallback,signal); }
+ catch(error) {
+  if(signal?.aborted)throw error;
+  const {recordErrorDiagnostic}=await import('./error-diagnostics');
+  recordErrorDiagnostic({operation:'内容翻译',category:'parse',error,parseFailure:'翻译未能安全对应原文，保留本次原始回复及已有译文；未自动重试。'});
+  return raw;
+ }
 }
