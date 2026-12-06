@@ -4208,14 +4208,20 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     shouldRunDeclineReply = Boolean(lastSendResult.hasDecline);
                 }
             }
+        
         } catch (error: any) {
             if (!isCurrentGeneration() || isAbortLikeError(error)) return;
+            const errorMessage = error?.message || String(error);
+            const errorStack = error instanceof Error && typeof error.stack === "string"
+                ? error.stack.replace(/^[^\n]*\n?/, "").slice(0, 1400)
+                : "";
             const errorMsg = pushChatMessage({
                 sessionId: session.id,
                 role: "system",
-                content: `⚠️ 发送失败: ${error?.message || String(error)}`
+                content: `⚠️ 发送失败: ${errorMessage}${errorStack ? `\n堆栈:\n${errorStack}` : ""}`
             });
             setMessages(prev => [...prev, errorMsg]);
+
         } finally {
             if (finishGenerationRun(session.id, generationRunId)) {
                 isGeneratingRef.current = false;
