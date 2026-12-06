@@ -1370,9 +1370,7 @@ export function isWorldBookEntryActivated(entry: WorldBookEntry, contextText: st
     if (entry.constant) return true;
 
     // Key string is usually comma separated
-    const keys = entry.key.split(",").map(k => k.trim()).filter(Boolean);
-    if (keys.length === 0) return false;
-
+   const keys = (typeof entry.key === "string" ? entry.key : "").split(",").map(k => k.trim()).filter(Boolean); if (keys.length === 0) return false;
     let keyMatch = false;
     if (entry.use_regex) {
         keyMatch = keys.some(k => {
